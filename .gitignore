@@ -1,0 +1,6 @@
+/target/
+Cargo.lock
+cutting_log.csv
+cutting_log_backup.csv
+*.exe
+*.pdb

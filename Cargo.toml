@@ -1,0 +1,21 @@
+[package]
+name = "cutting_timer"
+version = "0.1.0"
+edition = "2021"
+description = "MASTER-K80S PLC (USR-W610) cutting time monitor & mock PLC simulator in Rust"
+default-run = "cutting_timer"
+
+[dependencies]
+eframe = "0.29"
+chrono = "0.4"
+csv = "1.3"
+clap = { version = "4", features = ["derive"] }
+serialport = "4"
+
+[[bin]]
+name = "cutting_timer"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock_plc"
+path = "src/bin/mock_plc.rs"
