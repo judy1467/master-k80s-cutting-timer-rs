@@ -10,9 +10,15 @@ use crate::protocol::{self, PlcSnapshot};
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const IO_TIMEOUT: Duration = Duration::from_millis(300);
+const RETRY_DRAIN_WAIT: Duration = Duration::from_millis(15);
+const WARN_CONSECUTIVE_FAILURES: u32 = 3;
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const SLEEP_TICK: Duration = Duration::from_millis(100);
+
+fn should_emit_warn(consecutive_failures: u32) -> bool {
+    consecutive_failures >= WARN_CONSECUTIVE_FAILURES
+}
 
 // ── PollConfig ───────────────────────────────────────────────────────────────
 
@@ -249,6 +255,7 @@ fn worker_loop(
 
         // ── Inner polling loop ───────────────────────────────────────────
         let mut need_drain = false;
+        let mut consecutive_failures: u32 = 0;
 
         loop {
             if !is_active() {
@@ -259,6 +266,12 @@ fn worker_loop(
 
             // Drain leftover bytes from previous cycle
             if need_drain {
+                if consecutive_failures > 0 {
+                    interruptible_sleep(&stop_flag, RETRY_DRAIN_WAIT);
+                    if !is_active() {
+                        break;
+                    }
+                }
                 let _ = stream.set_nonblocking(true);
                 let mut drain_buf = [0u8; 1024];
                 loop {
@@ -301,10 +314,12 @@ fn worker_loop(
             let mut read_err = false;
 
             loop {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     timed_out = true;
                     break;
                 }
+                let _ = stream.set_read_timeout(Some(remaining));
 
                 let mut chunk = [0u8; 512];
                 match stream.read(&mut chunk) {
@@ -358,31 +373,17 @@ fn worker_loop(
                 break;
             }
 
-            if timed_out {
-                need_drain = true;
-                let _ = tx.send(PollerEvent::Warn {
-                    session_id,
-                    message: "PLC 응답 시간 초과 (배선/스위치/통신허용 확인)".into(),
-                });
-                if let Some(ref cb) = on_event {
-                    cb();
-                }
-            } else if !protocol::has_complete_rss_frame(&buf) && buf.is_empty() {
-                // Timeout with empty buffer
-                need_drain = true;
-                let _ = tx.send(PollerEvent::Warn {
-                    session_id,
-                    message: "PLC 응답 시간 초과 (배선/스위치/통신허용 확인)".into(),
-                });
-                if let Some(ref cb) = on_event {
-                    cb();
-                }
+            let mut warn_msg: Option<String> = None;
+
+            if timed_out || (!protocol::has_complete_rss_frame(&buf) && buf.is_empty()) {
+                warn_msg = Some("PLC 응답 시간 초과 (배선/스위치/통신허용 확인)".into());
             } else {
                 // Parse response
                 let expected_blocks = protocol::POLL_VARIABLES.len();
                 match protocol::parse_rss_response(&buf, config.station, expected_blocks) {
                     Ok(words) => {
                         if let Some(snapshot) = protocol::decode_poll_words(&words) {
+                            consecutive_failures = 0;
                             let _ = tx.send(PollerEvent::Data {
                                 session_id,
                                 snapshot,
@@ -391,26 +392,29 @@ fn worker_loop(
                                 cb();
                             }
                         } else {
-                            need_drain = true;
-                            let _ = tx.send(PollerEvent::Warn {
-                                session_id,
-                                message: "응답 워드 개수 부족".into(),
-                            });
-                            if let Some(ref cb) = on_event {
-                                cb();
-                            }
+                            warn_msg = Some("응답 워드 개수 부족".into());
                         }
                     }
                     Err(msg) => {
-                        need_drain = true;
-                        let _ = tx.send(PollerEvent::Warn {
-                            session_id,
-                            message: msg,
-                        });
-                        if let Some(ref cb) = on_event {
-                            cb();
-                        }
+                        warn_msg = Some(msg);
                     }
+                }
+            }
+
+            if let Some(msg) = warn_msg {
+                need_drain = true;
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if should_emit_warn(consecutive_failures) {
+                    let _ = tx.send(PollerEvent::Warn {
+                        session_id,
+                        message: msg,
+                    });
+                    if let Some(ref cb) = on_event {
+                        cb();
+                    }
+                } else {
+                    // 일시적 1~2회 유실은 경고 없이 즉시 재시도
+                    continue;
                 }
             }
 
@@ -553,5 +557,110 @@ mod tests {
         assert_eq!(cfg.port, 9000);
         assert_eq!(cfg.station, 1);
         assert_eq!(cfg.poll_ms, 200);
+    }
+
+    #[test]
+    fn warn_threshold_behavior() {
+        assert!(!should_emit_warn(0));
+        assert!(!should_emit_warn(1));
+        assert!(!should_emit_warn(2));
+        assert!(should_emit_warn(3));
+        assert!(should_emit_warn(4));
+    }
+
+    #[test]
+    fn transient_timeout_retries_silently_without_warn() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 256];
+            // 1st request: intentionally drop (no response)
+            let _ = sock.read(&mut req_buf);
+            // 2nd request (immediate retry): reply with valid ACK
+            if let Ok(n) = sock.read(&mut req_buf) {
+                if n > 0 {
+                    let ack = protocol::build_rss_ack(1, &[0x0001, 0x0000, 0x0001, 0x0002], true, 'r');
+                    let _ = sock.write_all(&ack);
+                    let _ = sock.flush();
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let active = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = mpsc::channel();
+        let cfg = PollConfig {
+            host: "127.0.0.1".into(),
+            port,
+            station: 1,
+            poll_ms: 100,
+        };
+        let handle = PollerHandle::start(cfg, 1, Arc::clone(&active), tx, None);
+
+        let mut saw_warn = false;
+        let mut saw_data = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_data {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    PollerEvent::Warn { .. } => saw_warn = true,
+                    PollerEvent::Data { snapshot, .. } => {
+                        assert_eq!(snapshot.p4, 0x0001);
+                        assert_eq!(snapshot.d1, 0x0002);
+                        saw_data = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        handle.stop();
+        let _ = server.join();
+        assert!(!saw_warn, "1회 일시 타임아웃에서는 경고가 발생하지 않아야 합니다");
+        assert!(saw_data, "즉시 재시도로 정상 Data를 수신해야 합니다");
+    }
+
+    #[test]
+    fn consecutive_timeouts_emit_warn_after_threshold() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            // Keep socket open but never reply
+            thread::sleep(Duration::from_millis(1500));
+        });
+
+        let active = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = mpsc::channel();
+        let cfg = PollConfig {
+            host: "127.0.0.1".into(),
+            port,
+            station: 1,
+            poll_ms: 100,
+        };
+        let handle = PollerHandle::start(cfg, 1, Arc::clone(&active), tx, None);
+
+        let mut saw_warn = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_warn {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                if let PollerEvent::Warn { message, .. } = ev {
+                    assert!(message.contains("PLC 응답 시간 초과"));
+                    saw_warn = true;
+                }
+            }
+        }
+
+        handle.stop();
+        let _ = server.join();
+        assert!(saw_warn, "3회 연속 타임아웃 시 경고가 발생해야 합니다");
     }
 }
