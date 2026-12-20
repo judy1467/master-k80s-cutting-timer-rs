@@ -23,9 +23,13 @@ struct Args {
     #[arg(long, default_value = "9600")]
     baud: u32,
 
-    /// PLC 국번 0~31
+    /// PLC 국번 0~31 (단일 국번)
     #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=31))]
     station: u8,
+
+    /// 다중 PLC 국번 목록 (예: --stations 0-2 또는 --stations 0,1,2)
+    #[arg(long)]
+    stations: Option<String>,
 
     /// Optional TCP server port (e.g. --tcp 8899)
     #[arg(long)]
@@ -69,6 +73,23 @@ impl MockState {
 
 // ── Protocol helpers ──────────────────────────────────────────────────────────
 
+fn handle_request_frame_multi(frame: &[u8], states: &[MockState]) -> Option<Vec<u8>> {
+    let eot_idx = frame.iter().position(|&b| b == protocol::EOT)?;
+    if frame[0] != protocol::ENQ {
+        return None;
+    }
+    let payload = std::str::from_utf8(&frame[1..eot_idx])
+        .ok()
+        .filter(|s| s.is_ascii())?;
+    if payload.len() < 7 {
+        return None;
+    }
+    let req_station = u8::from_str_radix(&payload[0..2], 16).ok()?;
+    let target = states.iter().find(|s| s.station == req_station)?;
+    handle_request_frame(frame, target)
+}
+
+#[allow(dead_code)]
 fn handle_request_frame(frame: &[u8], state: &MockState) -> Option<Vec<u8>> {
     let eot_idx = frame.iter().position(|&b| b == protocol::EOT)?;
     if frame[0] != protocol::ENQ {
@@ -192,53 +213,72 @@ fn extract_frames(buf: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
 
 // ── Auto cycle thread ─────────────────────────────────────────────────────────
 
-fn auto_cycle_thread(state: Arc<Mutex<MockState>>, running: Arc<AtomicBool>) {
+fn auto_cycle_thread(states: Arc<Mutex<Vec<MockState>>>, idx: usize, running: Arc<AtomicBool>) {
+    // Stagger start time per station so cycles don't all toggle at once
+    if idx > 0 {
+        let delay = (idx as f64) * 0.7;
+        if interruptible_sleep(delay, &running, &states, idx) {
+            // Fall through into normal loop if still running
+        }
+    }
+    let station_id = states.lock().unwrap()[idx].station;
+    let is_multi = states.lock().unwrap().len() > 1;
+    let prefix = if is_multi {
+        format!("[모의 PLC {:02}]", station_id)
+    } else {
+        "[모의 PLC]".to_string()
+    };
+
     loop {
         if !running.load(Ordering::Relaxed) {
             break;
         }
 
-        let is_auto = state.lock().unwrap().auto_mode;
+        let is_auto = states.lock().unwrap()[idx].auto_mode;
 
         if is_auto {
             // Step 1: 대기 / 소재 이송
             {
-                let mut s = state.lock().unwrap();
+                let mut list = states.lock().unwrap();
+                let s = &mut list[idx];
                 s.p0_word = 0b0000_0000_0000_0011;
                 s.p4_word = 0b0000_0000_0001_0000;
                 s.d1_val = 1;
             }
-            if interruptible_sleep(2.0, &running, &state) {
+            if interruptible_sleep(2.0, &running, &states, idx) {
                 continue;
             }
-            if !state.lock().unwrap().auto_mode {
+            if !states.lock().unwrap()[idx].auto_mode {
                 continue;
             }
 
             // Step 2: 절단 시작
             {
-                let mut s = state.lock().unwrap();
+                let mut list = states.lock().unwrap();
+                let s = &mut list[idx];
                 s.p0_word = 0b0000_0100_0000_0001;
                 s.p4_word = 0b0000_0000_0000_0001;
                 s.d1_val = 2;
             }
-            println!("[모의 PLC] ▶ 절단 시작 (P040 ON, D0001=2)");
-            if interruptible_sleep(3.2, &running, &state) {
+            println!("{} ▶ 절단 시작 (P040 ON, D0001=2)", prefix);
+            let cut_secs = 2.6 + ((idx % 4) as f64) * 0.4;
+            if interruptible_sleep(cut_secs, &running, &states, idx) {
                 continue;
             }
-            if !state.lock().unwrap().auto_mode {
+            if !states.lock().unwrap()[idx].auto_mode {
                 continue;
             }
 
             // Step 3: 절단 종료
             {
-                let mut s = state.lock().unwrap();
+                let mut list = states.lock().unwrap();
+                let s = &mut list[idx];
                 s.p0_word = 0b0001_0000_0000_0001;
                 s.p4_word = 0b0000_0000_0100_0000;
                 s.d1_val = 4;
             }
-            println!("[모의 PLC] ■ 절단 종료 (P040 OFF, D0001=4)");
-            if interruptible_sleep(2.0, &running, &state) {
+            println!("{} ■ 절단 종료 (P040 OFF, D0001=4)", prefix);
+            if interruptible_sleep(2.0, &running, &states, idx) {
                 continue;
             }
         } else {
@@ -248,14 +288,19 @@ fn auto_cycle_thread(state: Arc<Mutex<MockState>>, running: Arc<AtomicBool>) {
 }
 
 /// Sleep for `secs` in 100ms chunks. Returns true if interrupted (running=false or auto_mode=false).
-fn interruptible_sleep(secs: f64, running: &Arc<AtomicBool>, state: &Arc<Mutex<MockState>>) -> bool {
+fn interruptible_sleep(
+    secs: f64,
+    running: &Arc<AtomicBool>,
+    states: &Arc<Mutex<Vec<MockState>>>,
+    idx: usize,
+) -> bool {
     let total_ms = (secs * 1000.0) as u64;
     let mut elapsed = 0u64;
     while elapsed < total_ms {
         if !running.load(Ordering::Relaxed) {
             return true;
         }
-        if !state.lock().unwrap().auto_mode {
+        if !states.lock().unwrap()[idx].auto_mode {
             return true;
         }
         let chunk = 100u64.min(total_ms - elapsed);
@@ -269,7 +314,7 @@ fn interruptible_sleep(secs: f64, running: &Arc<AtomicBool>, state: &Arc<Mutex<M
 
 fn serial_responder(
     port: &mut Box<dyn SerialPort>,
-    state: Arc<Mutex<MockState>>,
+    states: Arc<Mutex<Vec<MockState>>>,
     running: Arc<AtomicBool>,
 ) {
     let mut buf: Vec<u8> = Vec::new();
@@ -290,8 +335,8 @@ fn serial_responder(
 
                 for frame in frames {
                     let resp = {
-                        let s = state.lock().unwrap();
-                        handle_request_frame(&frame, &s)
+                        let s = states.lock().unwrap();
+                        handle_request_frame_multi(&frame, &s)
                     };
                     if let Some(resp_bytes) = resp {
                         if port.write_all(&resp_bytes).is_err() {
@@ -315,7 +360,7 @@ fn serial_responder(
 
 fn tcp_responder(
     listener: TcpListener,
-    state: Arc<Mutex<MockState>>,
+    states: Arc<Mutex<Vec<MockState>>>,
     running: Arc<AtomicBool>,
 ) {
     listener
@@ -372,8 +417,8 @@ fn tcp_responder(
 
                     for frame in frames {
                         let resp = {
-                            let s = state.lock().unwrap();
-                            handle_request_frame(&frame, &s)
+                            let s = states.lock().unwrap();
+                            handle_request_frame_multi(&frame, &s)
                         };
                         if let Some(resp_bytes) = resp {
                             if stream.write_all(&resp_bytes).is_err() {
@@ -404,6 +449,14 @@ fn tcp_responder(
 fn main() {
     let args = Args::parse();
 
+    let station_list = match &args.stations {
+        Some(spec) => protocol::parse_stations(spec).unwrap_or_else(|e| {
+            println!("국번 목록 오류: {}", e);
+            std::process::exit(1);
+        }),
+        None => vec![args.station],
+    };
+
     println!(
         "=== MASTER-K80S 모의 PLC 시뮬레이터 ({}, {}bps, 국번 {}) ===",
         if let Some(tcp_port) = args.tcp {
@@ -412,31 +465,36 @@ fn main() {
             args.port.clone()
         },
         args.baud,
-        args.station
+        protocol::format_stations(&station_list)
     );
 
-    let state = Arc::new(Mutex::new(MockState::new(args.station)));
+    let states = Arc::new(Mutex::new(
+        station_list
+            .iter()
+            .map(|&st| MockState::new(st))
+            .collect::<Vec<_>>(),
+    ));
     let running = Arc::new(AtomicBool::new(true));
 
-    // Auto cycle thread
-    let t_auto = thread::spawn({
-        let state = Arc::clone(&state);
+    // One auto-cycle thread per simulated station
+    let mut t_autos = Vec::new();
+    for idx in 0..station_list.len() {
+        let states = Arc::clone(&states);
         let running = Arc::clone(&running);
-        move || auto_cycle_thread(state, running)
-    });
+        t_autos.push(thread::spawn(move || auto_cycle_thread(states, idx, running)));
+    }
 
     // Transport: serial or TCP
     let t_transport = if let Some(tcp_port) = args.tcp {
-        let listener = TcpListener::bind(("127.0.0.1", tcp_port))
-            .unwrap_or_else(|e| {
-                println!("TCP 바인드 실패 (127.0.0.1:{}): {}", tcp_port, e);
-                std::process::exit(1);
-            });
+        let listener = TcpListener::bind(("127.0.0.1", tcp_port)).unwrap_or_else(|e| {
+            println!("TCP 바인드 실패 (127.0.0.1:{}): {}", tcp_port, e);
+            std::process::exit(1);
+        });
         println!("[모의 PLC] TCP 서버 대기: 127.0.0.1:{}", tcp_port);
         thread::spawn({
-            let state = Arc::clone(&state);
+            let states = Arc::clone(&states);
             let running = Arc::clone(&running);
-            move || tcp_responder(listener, state, running)
+            move || tcp_responder(listener, states, running)
         })
     } else {
         let mut port = serialport::new(&args.port, args.baud)
@@ -447,9 +505,9 @@ fn main() {
                 std::process::exit(1);
             });
         thread::spawn({
-            let state = Arc::clone(&state);
+            let states = Arc::clone(&states);
             let running = Arc::clone(&running);
-            move || serial_responder(&mut port, state, running)
+            move || serial_responder(&mut port, states, running)
         })
     };
 
@@ -481,28 +539,34 @@ fn main() {
                 break;
             }
             "a" => {
-                state.lock().unwrap().auto_mode = true;
-                println!("[모의 PLC] 자동 사이클 모드 ON");
+                for s in states.lock().unwrap().iter_mut() {
+                    s.auto_mode = true;
+                }
+                println!("[모의 PLC] 전체 국번 자동 사이클 모드 ON");
             }
             "1" => {
-                let mut s = state.lock().unwrap();
-                s.auto_mode = false;
-                s.p4_word = 0x0001;
-                s.d1_val = 2;
-                println!("[모의 PLC] 수동: P040 ON (D0001=2)");
+                for s in states.lock().unwrap().iter_mut() {
+                    s.auto_mode = false;
+                    s.p4_word = 0x0001;
+                    s.d1_val = 2;
+                }
+                println!("[모의 PLC] 수동: 전체 P040 ON (D0001=2)");
             }
             "0" => {
-                let mut s = state.lock().unwrap();
-                s.auto_mode = false;
-                s.p4_word = 0x0000;
-                s.d1_val = 4;
-                println!("[모의 PLC] 수동: P040 OFF (D0001=4)");
+                for s in states.lock().unwrap().iter_mut() {
+                    s.auto_mode = false;
+                    s.p4_word = 0x0000;
+                    s.d1_val = 4;
+                }
+                println!("[모의 PLC] 수동: 전체 P040 OFF (D0001=4)");
             }
             _ => {}
         }
     }
 
-    let _ = t_auto.join();
+    for t in t_autos {
+        let _ = t.join();
+    }
     let _ = t_transport.join();
     println!("모의 PLC 종료");
 }
