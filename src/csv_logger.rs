@@ -35,6 +35,28 @@ pub fn backup_log_path(log_path: &Path) -> PathBuf {
     }
 }
 
+/// Return the CSV path for a given PLC station.
+/// Single-station mode keeps `base_path` unchanged for full backward compatibility.
+/// Multi-station mode appends `_stNN` before the extension (e.g. `cutting_log_st00.csv`).
+pub fn station_log_path(base_path: &Path, station: u8, is_multi: bool) -> PathBuf {
+    if !is_multi {
+        return base_path.to_path_buf();
+    }
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cutting_log");
+    let ext = base_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("csv");
+    let file_name = format!("{}_st{:02}.{}", stem, station, ext);
+    match base_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
 fn open_csv_reader(log_path: &Path) -> std::io::Result<csv::Reader<BufReader<File>>> {
     let mut file = File::open(log_path)?;
     let mut bom_buf = [0u8; 3];
