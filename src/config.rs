@@ -17,7 +17,7 @@ pub fn default_config_path() -> PathBuf {
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
-    pub station: u8,
+    pub stations: Vec<u8>,
     pub poll_ms: u64,
     pub trigger: TriggerConfig,
 }
@@ -27,7 +27,7 @@ impl Default for AppConfig {
         Self {
             host: protocol::DEFAULT_HOST.to_string(),
             port: protocol::DEFAULT_PORT,
-            station: protocol::DEFAULT_STATION,
+            stations: vec![protocol::DEFAULT_STATION],
             poll_ms: protocol::DEFAULT_POLL_MS,
             trigger: TriggerConfig::default(),
         }
@@ -56,6 +56,7 @@ impl AppConfig {
             .copied()
             .unwrap_or("P040");
 
+        let station_spec = protocol::format_stations(&self.stations);
         format!(
             "# MASTER-K80S 절단 시간 측정기 설정 파일\r\n\
              host = {}\r\n\
@@ -69,7 +70,7 @@ impl AppConfig {
              end_edge = {}\r\n",
             self.host.trim(),
             self.port,
-            self.station,
+            station_spec,
             self.poll_ms,
             self.trigger.auto_enabled,
             start_bit,
@@ -107,11 +108,9 @@ impl AppConfig {
                         }
                     }
                 }
-                "station" => {
-                    if let Ok(v) = val.parse::<u8>() {
-                        if v <= 31 {
-                            cfg.station = v;
-                        }
+                "station" | "stations" => {
+                    if let Ok(list) = protocol::parse_stations(val) {
+                        cfg.stations = list;
                     }
                 }
                 "poll_ms" => {
@@ -163,7 +162,7 @@ mod tests {
         let cfg = AppConfig {
             host: "192.168.0.55".to_string(),
             port: 9001,
-            station: 3,
+            stations: vec![0, 1, 2, 5],
             poll_ms: 150,
             trigger: TriggerConfig {
                 auto_enabled: false,
@@ -175,6 +174,7 @@ mod tests {
         };
 
         let text = cfg.to_ini_string();
+        assert!(text.contains("station = 0-2,5"));
         assert!(text.contains("start_bit = P003"));
         assert!(text.contains("end_bit = P042"));
 
@@ -197,7 +197,7 @@ mod tests {
         let def = AppConfig::default();
         assert_eq!(parsed.host, def.host);
         assert_eq!(parsed.port, def.port);
-        assert_eq!(parsed.station, def.station);
+        assert_eq!(parsed.stations, def.stations);
         assert_eq!(parsed.poll_ms, def.poll_ms);
         assert_eq!(parsed.trigger.start_bit_idx, def.trigger.start_bit_idx);
         assert_eq!(parsed.trigger.end_edge, def.trigger.end_edge);
