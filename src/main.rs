@@ -113,6 +113,10 @@ struct App {
 
     // error dialog
     error_msg: Option<String>,
+
+    // big-monitor dashboard / fullscreen
+    dashboard: bool,
+    fullscreen: bool,
 }
 
 impl App {
@@ -133,12 +137,22 @@ impl App {
         let mut csv_logger = CsvLogger::new(log_path.clone());
         let backup_notice = csv_logger.recover_backup();
         let initial_counts = csv_logger::load_last_cut_counts_with_backup(&log_path);
+        let last_rows = csv_logger::load_last_rows_with_backup(&log_path);
 
         let mut stations = BTreeMap::new();
         for &st in &station_list {
             let init_cnt = initial_counts.get(&st).copied().unwrap_or(0);
             let trig = saved_config.trigger_for(st);
-            stations.insert(st, StationState::new(st, init_cnt, trig));
+            let mut state = StationState::new(st, init_cnt, trig);
+            if let Some(r) = last_rows.get(&st) {
+                state.engine.seed_last_record(cutting_timer::timer::CutRecord {
+                    count: r.count,
+                    start_wall: r.start_wall.clone(),
+                    end_wall: r.end_wall.clone(),
+                    elapsed_secs: r.elapsed_secs,
+                });
+            }
+            stations.insert(st, state);
         }
 
         let mut app = Self {
@@ -164,6 +178,8 @@ impl App {
             comm_log: VecDeque::with_capacity(MAX_COMM_LOG_LINES),
             last_csv_flush: Instant::now(),
             error_msg: None,
+            dashboard: false,
+            fullscreen: false,
         };
 
         if let Some(msg) = backup_notice {
@@ -199,6 +215,116 @@ impl App {
 
     fn is_multi_station(&self) -> bool {
         self.stations.len() > 1
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Big-monitor dashboard: one card per station showing the last cut time.
+    fn draw_dashboard(&self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+
+        let n = self.stations.len().max(1);
+        let gap = 10.0_f32;
+        let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+        // pick the column count whose card shape is closest to 16:10
+        let mut best_cols = 1usize;
+        let mut best_score = f32::MAX;
+        for cols in 1..=n {
+            let rows = (n + cols - 1) / cols;
+            let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+            let ch = (h - gap * (rows as f32 - 1.0)) / rows as f32;
+            if cw <= 0.0 || ch <= 0.0 {
+                continue;
+            }
+            let score = ((cw / ch) - 1.6).abs();
+            if score < best_score {
+                best_score = score;
+                best_cols = cols;
+            }
+        }
+        let cols = best_cols;
+        let rows = (n + cols - 1) / cols;
+        let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let ch = (h - gap * (rows as f32 - 1.0)) / rows as f32;
+
+        for (i, st) in self.stations.values().enumerate() {
+            let (r, c) = (i / cols, i % cols);
+            let min = egui::pos2(
+                rect.left() + c as f32 * (cw + gap),
+                rect.top() + r as f32 * (ch + gap),
+            );
+            let card = egui::Rect::from_min_size(min, egui::vec2(cw, ch));
+            let running = st.engine.is_running();
+            let bg = if running {
+                egui::Color32::from_rgb(0x0D, 0x47, 0xA1)
+            } else {
+                match st.link {
+                    StationLinkState::Ok => egui::Color32::from_rgb(0x1B, 0x5E, 0x20),
+                    StationLinkState::Warn => egui::Color32::from_rgb(0xB2, 0x6A, 0x00),
+                    StationLinkState::Waiting => egui::Color32::from_rgb(0x42, 0x42, 0x42),
+                }
+            };
+            painter.rect_filled(card, 12.0, bg);
+
+            let white = egui::Color32::WHITE;
+            let soft = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+
+            // header: station + count
+            painter.text(
+                card.left_top() + egui::vec2(ch * 0.06, ch * 0.05),
+                egui::Align2::LEFT_TOP,
+                format!("국번 {:02}", st.station),
+                egui::FontId::proportional((ch * 0.13).clamp(12.0, 90.0)),
+                white,
+            );
+            painter.text(
+                card.right_top() + egui::vec2(-ch * 0.06, ch * 0.07),
+                egui::Align2::RIGHT_TOP,
+                format!("누적 {}회", st.engine.cut_count()),
+                egui::FontId::proportional((ch * 0.09).clamp(10.0, 60.0)),
+                soft,
+            );
+
+            // main value
+            let (main_text, sub_text) = if running {
+                (
+                    format!("{:.1}", st.engine.display_elapsed_secs()),
+                    "측정 중...".to_string(),
+                )
+            } else if let Some(last) = st.engine.history().front() {
+                let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
+                (
+                    format!("{:.2}", last.elapsed_secs),
+                    format!("마지막 절단 종료 {}", end_time),
+                )
+            } else {
+                ("-".to_string(), "절단 기록 없음".to_string())
+            };
+            let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
+            painter.text(
+                card.center() + egui::vec2(0.0, ch * 0.02),
+                egui::Align2::CENTER_CENTER,
+                format!("{} 초", main_text),
+                egui::FontId::proportional(big),
+                white,
+            );
+            painter.text(
+                card.center_bottom() + egui::vec2(0.0, -ch * 0.05),
+                egui::Align2::CENTER_BOTTOM,
+                if st.link == StationLinkState::Warn {
+                    format!("⚠ 응답 없음 (마지막 값 표시) — {}", sub_text)
+                } else {
+                    sub_text
+                },
+                egui::FontId::proportional((ch * 0.09).clamp(10.0, 60.0)),
+                soft,
+            );
+        }
     }
 
     fn format_station_prefix(&self, station: u8) -> String {
@@ -569,6 +695,14 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keyboard: F11 toggles fullscreen, Esc leaves fullscreen
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            let on = !self.fullscreen;
+            self.set_fullscreen(ctx, on);
+        } else if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_fullscreen(ctx, false);
+        }
+
         // Drain poller events
         self.drain_events();
 
@@ -638,8 +772,25 @@ impl eframe::App for App {
                     }
 
                     ui.colored_label(self.status_color, &self.status_text);
+
+                    ui.separator();
+                    let dash_label = if self.dashboard { "상세 화면" } else { "전체 현황판" };
+                    if ui.button(dash_label).clicked() {
+                        self.dashboard = !self.dashboard;
+                    }
+                    let fs_label = if self.fullscreen { "전체화면 해제(F11)" } else { "전체화면(F11)" };
+                    if ui.button(fs_label).clicked() {
+                        let on = !self.fullscreen;
+                        self.set_fullscreen(ctx, on);
+                    }
                 });
             });
+
+            if self.dashboard {
+                ui.add_space(6.0);
+                self.draw_dashboard(ui);
+                return;
+            }
 
             // ── Station selector bar (shown in multi-station mode) ────────
             if self.is_multi_station() {

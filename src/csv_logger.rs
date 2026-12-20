@@ -86,6 +86,25 @@ pub fn load_last_cut_counts_with_backup(log_path: &Path) -> BTreeMap<u8, u64> {
     counts
 }
 
+/// Return the most recent row (highest `count`) per station from the log + backup.
+pub fn load_last_rows_with_backup(log_path: &Path) -> BTreeMap<u8, CsvRow> {
+    let mut last: BTreeMap<u8, CsvRow> = BTreeMap::new();
+    for path in [log_path.to_path_buf(), backup_log_path(log_path)] {
+        let Ok(rows) = read_data_rows(&path) else {
+            continue;
+        };
+        for row in rows {
+            match last.get(&row.station) {
+                Some(existing) if existing.count >= row.count => {}
+                _ => {
+                    last.insert(row.station, row);
+                }
+            }
+        }
+    }
+    last
+}
+
 pub fn load_last_cut_count_for_station_with_backup(log_path: &Path, station: u8) -> u64 {
     load_last_cut_counts_with_backup(log_path)
         .get(&station)

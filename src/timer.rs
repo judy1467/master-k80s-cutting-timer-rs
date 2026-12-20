@@ -203,6 +203,14 @@ impl CuttingTimerEngine {
         &self.history
     }
 
+    /// Seed the most recent record loaded from the CSV log at startup so the
+    /// dashboard can show the last cut time before a new cut completes.
+    pub fn seed_last_record(&mut self, rec: CutRecord) {
+        if self.history.is_empty() {
+            self.history.push_front(rec);
+        }
+    }
+
     fn start_internal(&mut self, is_auto: bool) -> Option<String> {
         if self.phase == TimerPhase::Running {
             return None;
