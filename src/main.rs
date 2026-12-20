@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // main.rs — MASTER-K80S 절단 시간 측정기 (USR-W610)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -33,12 +33,57 @@ struct Cli {
     config_file: Option<String>,
 }
 
+// ── Per-station runtime state ───────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StationLinkState {
+    Waiting,
+    Ok,
+    Warn,
+}
+
+struct StationState {
+    station: u8,
+    link: StationLinkState,
+    snapshot: Option<PlcSnapshot>,
+    d1_value: Option<u16>,
+    trigger_cfg: TriggerConfig,
+    engine: CuttingTimerEngine,
+    warn_repeat_cnt: u32,
+    last_warn_msg: String,
+}
+
+impl StationState {
+    fn new(station: u8, initial_count: u64, trigger_cfg: TriggerConfig) -> Self {
+        Self {
+            station,
+            link: StationLinkState::Waiting,
+            snapshot: None,
+            d1_value: None,
+            trigger_cfg,
+            engine: CuttingTimerEngine::new(initial_count),
+            warn_repeat_cnt: 0,
+            last_warn_msg: String::new(),
+        }
+    }
+
+    fn reset_link_warn(&mut self) {
+        self.warn_repeat_cnt = 0;
+        self.last_warn_msg.clear();
+    }
+}
+
 // ── App state ─────────────────────────────────────────────────────────────────
 
 struct App {
     // config persistence
     config_path: PathBuf,
+    base_log_path: PathBuf,
     saved_config: AppConfig,
+
+    // unified CSV logger (all stations in one file with 국번 column)
+    csv_logger: CsvLogger,
+    csv_filename: String,
 
     // connection
     host: String,
@@ -54,24 +99,16 @@ struct App {
     // status
     status_text: String,
     status_color: egui::Color32,
-    warn_repeat_cnt: u32,
-    last_warn_msg: String,
+    last_reconnect_msg: String,
 
-    // PLC data
-    snapshot: Option<PlcSnapshot>,
-    d1_value: Option<u16>,
-
-    // trigger config
-    trigger_cfg: TriggerConfig,
-
-    // timer (single source of truth for measurement state & recent history)
-    engine: CuttingTimerEngine,
+    // per-station states (sorted by station ID)
+    stations: BTreeMap<u8, StationState>,
+    selected_station: u8,
 
     // comm log
     comm_log: VecDeque<String>,
 
-    // csv
-    csv_logger: CsvLogger,
+    // csv flush timer
     last_csv_flush: Instant,
 
     // error dialog
@@ -81,15 +118,37 @@ struct App {
 impl App {
     fn new(log_path: PathBuf, config_path: PathBuf) -> Self {
         let saved_config = AppConfig::load(&config_path);
+        let station_list = if saved_config.stations.is_empty() {
+            vec![protocol::DEFAULT_STATION]
+        } else {
+            saved_config.stations.clone()
+        };
+        let selected_station = station_list[0];
+
+        let csv_filename = log_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cutting_log.csv")
+            .to_string();
         let mut csv_logger = CsvLogger::new(log_path.clone());
         let backup_notice = csv_logger.recover_backup();
-        let initial_count = csv_logger::load_last_cut_count_with_backup(&log_path);
+        let initial_counts = csv_logger::load_last_cut_counts_with_backup(&log_path);
+
+        let mut stations = BTreeMap::new();
+        for &st in &station_list {
+            let init_cnt = initial_counts.get(&st).copied().unwrap_or(0);
+            let trig = saved_config.trigger_for(st);
+            stations.insert(st, StationState::new(st, init_cnt, trig));
+        }
 
         let mut app = Self {
             config_path,
+            base_log_path: log_path,
+            csv_logger,
+            csv_filename,
             host: saved_config.host.clone(),
             port_str: saved_config.port.to_string(),
-            station_str: saved_config.station.to_string(),
+            station_str: protocol::format_stations(&station_list),
             poll_ms_str: saved_config.poll_ms.to_string(),
             monitoring: false,
             active_session: Arc::new(AtomicU64::new(0)),
@@ -98,15 +157,11 @@ impl App {
             rx: None,
             status_text: "대기".to_string(),
             status_color: egui::Color32::from_rgb(0xCC, 0x00, 0x00),
-            warn_repeat_cnt: 0,
-            last_warn_msg: String::new(),
-            snapshot: None,
-            d1_value: None,
-            trigger_cfg: saved_config.trigger.clone(),
+            last_reconnect_msg: String::new(),
+            stations,
+            selected_station,
             saved_config,
-            engine: CuttingTimerEngine::new(initial_count),
             comm_log: VecDeque::with_capacity(MAX_COMM_LOG_LINES),
-            csv_logger,
             last_csv_flush: Instant::now(),
             error_msg: None,
         };
@@ -116,6 +171,42 @@ impl App {
         }
 
         app
+    }
+
+    fn reconcile_stations(&mut self, station_list: &[u8]) {
+        // Keep existing StationState entries for stations still present so UI history/triggers survive
+        self.stations.retain(|st, _| station_list.contains(st));
+
+        let missing: Vec<u8> = station_list
+            .iter()
+            .copied()
+            .filter(|st| !self.stations.contains_key(st))
+            .collect();
+
+        if !missing.is_empty() {
+            let counts = csv_logger::load_last_cut_counts_with_backup(&self.base_log_path);
+            for st in missing {
+                let init_cnt = counts.get(&st).copied().unwrap_or(0);
+                let trig = self.saved_config.trigger_for(st);
+                self.stations.insert(st, StationState::new(st, init_cnt, trig));
+            }
+        }
+
+        if !self.stations.contains_key(&self.selected_station) {
+            self.selected_station = station_list[0];
+        }
+    }
+
+    fn is_multi_station(&self) -> bool {
+        self.stations.len() > 1
+    }
+
+    fn format_station_prefix(&self, station: u8) -> String {
+        if self.is_multi_station() {
+            format!("[국번 {:02}] ", station)
+        } else {
+            String::new()
+        }
     }
 
     fn push_log(&mut self, msg: &str) {
@@ -128,7 +219,6 @@ impl App {
     }
 
     fn persist_config(&mut self) {
-        self.saved_config.trigger = self.trigger_cfg.clone();
         if let Ok(poll_cfg) = poller::validate_inputs(
             &self.host,
             &self.port_str,
@@ -137,8 +227,11 @@ impl App {
         ) {
             self.saved_config.host = poll_cfg.host;
             self.saved_config.port = poll_cfg.port;
-            self.saved_config.station = poll_cfg.station;
+            self.saved_config.stations = poll_cfg.stations;
             self.saved_config.poll_ms = poll_cfg.poll_ms;
+        }
+        for (&st, state) in &self.stations {
+            self.saved_config.set_trigger_for(st, state.trigger_cfg.clone());
         }
         if let Err(err) = self.saved_config.save(&self.config_path) {
             self.push_log(&format!("설정 저장 실패: {}", err));
@@ -161,8 +254,13 @@ impl App {
 
         self.host = cfg.host.clone();
         self.port_str = cfg.port.to_string();
-        self.station_str = cfg.station.to_string();
+        self.station_str = protocol::format_stations(&cfg.stations);
         self.poll_ms_str = cfg.poll_ms.to_string();
+
+        let current_keys: Vec<u8> = self.stations.keys().copied().collect();
+        if current_keys != cfg.stations {
+            self.reconcile_stations(&cfg.stations);
+        }
         self.persist_config();
 
         if let Some(h) = self.poller_handle.take() {
@@ -171,12 +269,16 @@ impl App {
         self.session_id += 1;
         let sid = self.session_id;
         self.active_session.store(sid, Ordering::Relaxed);
-        self.engine.clear_prev_bits();
+        for st in self.stations.values_mut() {
+            st.engine.clear_prev_bits();
+            st.link = StationLinkState::Waiting;
+            st.reset_link_warn();
+        }
 
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
         let handle = PollerHandle::start(
-            cfg,
+            cfg.clone(),
             sid,
             Arc::clone(&self.active_session),
             tx,
@@ -188,9 +290,16 @@ impl App {
         self.monitoring = true;
         self.status_text = "연결 중...".to_string();
         self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
-        self.warn_repeat_cnt = 0;
-        self.last_warn_msg.clear();
-        self.push_log("모니터링 시작");
+        self.last_reconnect_msg.clear();
+        if cfg.stations.len() == 1 {
+            self.push_log("모니터링 시작");
+        } else {
+            self.push_log(&format!(
+                "순차 모니터링 시작 ({}대: 국번 {})",
+                cfg.stations.len(),
+                protocol::format_stations(&cfg.stations)
+            ));
+        }
     }
 
     fn stop_monitoring(&mut self) {
@@ -200,10 +309,22 @@ impl App {
             h.stop();
         }
         self.rx = None;
-        if let Some(abort_msg) = self.engine.abort_auto_if_running("모니터링 중지") {
-            self.push_log(&abort_msg);
-        } else {
-            self.engine.clear_prev_bits();
+        let mut logs = Vec::new();
+        let is_multi = self.is_multi_station();
+        for st in self.stations.values_mut() {
+            st.link = StationLinkState::Waiting;
+            if let Some(abort_msg) = st.engine.abort_auto_if_running("모니터링 중지") {
+                logs.push(if is_multi {
+                    format!("[국번 {:02}] {}", st.station, abort_msg)
+                } else {
+                    abort_msg
+                });
+            } else {
+                st.engine.clear_prev_bits();
+            }
+        }
+        for msg in logs {
+            self.push_log(&msg);
         }
         self.monitoring = false;
         self.status_text = "연결 안 됨".to_string();
@@ -211,16 +332,69 @@ impl App {
         self.push_log("모니터링 중지");
     }
 
-    fn record_cut(&mut self, rec: cutting_timer::timer::CutRecord, log_msg: &str) {
-        self.push_log(log_msg);
+    fn record_cut_for(
+        &mut self,
+        station: u8,
+        rec: cutting_timer::timer::CutRecord,
+        log_msg: &str,
+    ) {
+        let prefix = self.format_station_prefix(station);
+        self.push_log(&format!("{}{}", prefix, log_msg));
         let row = CsvRow {
+            station,
             count: rec.count,
             start_wall: rec.start_wall,
             end_wall: rec.end_wall,
             elapsed_secs: rec.elapsed_secs,
         };
-        if let Some(csv_msg) = self.csv_logger.enqueue_and_flush(row) {
-            self.push_log(&csv_msg);
+        if let Some(m) = self.csv_logger.enqueue_and_flush(row) {
+            self.push_log(&m);
+        }
+    }
+
+    fn update_overall_status(&mut self) {
+        if !self.monitoring {
+            return;
+        }
+        let total = self.stations.len();
+        let ok_cnt = self
+            .stations
+            .values()
+            .filter(|s| s.link == StationLinkState::Ok)
+            .count();
+        let warn_cnt = self
+            .stations
+            .values()
+            .filter(|s| s.link == StationLinkState::Warn)
+            .count();
+
+        if total == 1 {
+            if let Some(st) = self.stations.values().next() {
+                match st.link {
+                    StationLinkState::Ok => {
+                        self.status_text = "모니터링 중".to_string();
+                        self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
+                    }
+                    StationLinkState::Warn => {
+                        self.status_text = if st.warn_repeat_cnt > 1 {
+                            format!("응답 지연 ({})", st.warn_repeat_cnt)
+                        } else {
+                            "통신 주의".to_string()
+                        };
+                        self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
+                    }
+                    StationLinkState::Waiting => {
+                        self.status_text = "모니터링 중".to_string();
+                        self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
+                    }
+                }
+            }
+        } else if warn_cnt == 0 {
+            self.status_text = format!("정상 {}/{}", ok_cnt, total);
+            self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
+        } else {
+            self.status_text = format!("정상 {}/{} (주의 {})", ok_cnt, total, warn_cnt);
+            self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
         }
     }
 
@@ -237,65 +411,104 @@ impl App {
             }
             match ev {
                 PollerEvent::Connected { detail, .. } => {
-                    self.engine.clear_prev_bits();
+                    for st in self.stations.values_mut() {
+                        st.engine.clear_prev_bits();
+                        st.reset_link_warn();
+                    }
+                    self.last_reconnect_msg.clear();
                     self.status_text = "모니터링 중".to_string();
                     self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
-                    self.warn_repeat_cnt = 0;
-                    self.last_warn_msg.clear();
                     self.push_log(&format!("연결 성공 ({})", detail));
                 }
-                PollerEvent::Data { snapshot, .. } => {
-                    if self.warn_repeat_cnt > 0 {
-                        self.push_log("PLC 통신 정상 복구됨");
-                        self.warn_repeat_cnt = 0;
-                        self.last_warn_msg.clear();
-                        self.status_text = "모니터링 중".to_string();
-                        self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
-                    } else if self.monitoring {
-                        self.status_text = "모니터링 중".to_string();
-                        self.status_color = egui::Color32::from_rgb(0x27, 0xAE, 0x60);
+                PollerEvent::Data {
+                    station, snapshot, ..
+                } => {
+                    let prefix = self.format_station_prefix(station);
+                    let mut recovered = false;
+                    let outcome = if let Some(st) = self.stations.get_mut(&station) {
+                        if st.warn_repeat_cnt > 0 {
+                            recovered = true;
+                            st.reset_link_warn();
+                        }
+                        st.link = StationLinkState::Ok;
+                        st.snapshot = Some(snapshot);
+                        st.d1_value = Some(snapshot.d1);
+                        let bits = snapshot.to_bit_map();
+                        st.engine.process_bits(bits, &st.trigger_cfg)
+                    } else {
+                        TriggerOutcome::None
+                    };
+
+                    if recovered {
+                        self.push_log(&format!("{}PLC 통신 정상 복구됨", prefix));
                     }
-                    self.snapshot = Some(snapshot);
-                    self.d1_value = Some(snapshot.d1);
-                    let bits = snapshot.to_bit_map();
-                    let outcome = self.engine.process_bits(bits, &self.trigger_cfg);
+                    self.update_overall_status();
+
                     match outcome {
                         TriggerOutcome::Started(msg) => {
-                            self.push_log(&msg);
+                            self.push_log(&format!("{}{}", prefix, msg));
                         }
                         TriggerOutcome::Stopped(rec, msg) => {
-                            self.record_cut(rec, &msg);
+                            self.record_cut_for(station, rec, &msg);
                         }
                         TriggerOutcome::Aborted(msg) => {
-                            self.push_log(&msg);
+                            self.push_log(&format!("{}{}", prefix, msg));
                         }
                         TriggerOutcome::None => {}
                     }
                 }
-                PollerEvent::Warn { message, .. } => {
-                    if message == self.last_warn_msg {
-                        self.warn_repeat_cnt += 1;
-                        self.status_text = format!("응답 지연 ({})", self.warn_repeat_cnt);
-                    } else {
-                        self.warn_repeat_cnt = 1;
-                        self.last_warn_msg = message.clone();
-                        self.status_text = "통신 주의".to_string();
-                        self.push_log(&format!("주의: {}", message));
+                PollerEvent::Warn {
+                    station, message, ..
+                } => {
+                    let prefix = self.format_station_prefix(station);
+                    let mut log_warn = None;
+                    let mut abort_log = None;
+                    if let Some(st) = self.stations.get_mut(&station) {
+                        st.link = StationLinkState::Warn;
+                        if let Some(abort_msg) = st.engine.abort_auto_if_running("PLC 응답 없음") {
+                            abort_log = Some(format!("{}{}", prefix, abort_msg));
+                        } else {
+                            st.engine.clear_prev_bits();
+                        }
+                        if message == st.last_warn_msg {
+                            st.warn_repeat_cnt += 1;
+                        } else {
+                            st.warn_repeat_cnt = 1;
+                            st.last_warn_msg = message.clone();
+                            log_warn = Some(format!("{}주의: {}", prefix, message));
+                        }
                     }
-                    self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
+                    if let Some(msg) = abort_log {
+                        self.push_log(&msg);
+                    }
+                    if let Some(msg) = log_warn {
+                        self.push_log(&msg);
+                    }
+                    self.update_overall_status();
                 }
                 PollerEvent::Reconnecting { message, .. } => {
-                    if let Some(abort_msg) = self.engine.abort_auto_if_running("통신 끊김") {
-                        self.push_log(&abort_msg);
-                    } else {
-                        self.engine.clear_prev_bits();
+                    let is_multi = self.is_multi_station();
+                    let mut abort_logs = Vec::new();
+                    for st in self.stations.values_mut() {
+                        st.link = StationLinkState::Waiting;
+                        if let Some(abort_msg) = st.engine.abort_auto_if_running("통신 끊김") {
+                            abort_logs.push(if is_multi {
+                                format!("[국번 {:02}] {}", st.station, abort_msg)
+                            } else {
+                                abort_msg
+                            });
+                        } else {
+                            st.engine.clear_prev_bits();
+                        }
+                    }
+                    for msg in abort_logs {
+                        self.push_log(&msg);
                     }
                     self.status_text = "재연결 대기...".to_string();
                     self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
-                    if message != self.last_warn_msg {
+                    if message != self.last_reconnect_msg {
                         self.push_log(&message);
-                        self.last_warn_msg = message;
-                        self.warn_repeat_cnt = 1;
+                        self.last_reconnect_msg = message;
                     }
                 }
             }
@@ -311,21 +524,44 @@ impl App {
         }
     }
 
+    fn any_timer_running(&self) -> bool {
+        self.stations.values().any(|s| s.engine.is_running())
+    }
+
+    fn any_csv_pending(&self) -> bool {
+        self.csv_logger.has_pending_work()
+    }
+
     fn manual_start(&mut self) {
-        if let Some(msg) = self.engine.start_manual() {
-            self.push_log(&msg);
+        let sel = self.selected_station;
+        let prefix = self.format_station_prefix(sel);
+        let msg = self
+            .stations
+            .get_mut(&sel)
+            .and_then(|s| s.engine.start_manual());
+        if let Some(m) = msg {
+            self.push_log(&format!("{}{}", prefix, m));
         }
     }
 
     fn manual_end(&mut self) {
-        if let Some((rec, msg)) = self.engine.stop_manual() {
-            self.record_cut(rec, &msg);
+        let sel = self.selected_station;
+        let res = self
+            .stations
+            .get_mut(&sel)
+            .and_then(|s| s.engine.stop_manual());
+        if let Some((rec, msg)) = res {
+            self.record_cut_for(sel, rec, &msg);
         }
     }
 
     fn reset_timer(&mut self) {
-        self.engine.reset();
-        self.push_log("타이머 초기화");
+        let sel = self.selected_station;
+        let prefix = self.format_station_prefix(sel);
+        if let Some(s) = self.stations.get_mut(&sel) {
+            s.engine.reset();
+        }
+        self.push_log(&format!("{}타이머 초기화", prefix));
     }
 }
 
@@ -339,10 +575,10 @@ impl eframe::App for App {
         // Periodic CSV flush
         self.flush_csv();
 
-        // Request repaint while running or while CSV/backup work is pending
-        if self.engine.is_running() {
+        // Request repaint while any station timer is running or CSV/backup work is pending
+        if self.any_timer_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.csv_logger.has_pending_work() {
+        } else if self.any_csv_pending() {
             ctx.request_repaint_after(Duration::from_secs(5));
         }
 
@@ -380,10 +616,10 @@ impl eframe::App for App {
                             egui::TextEdit::singleline(&mut self.port_str)
                                 .desired_width(60.0),
                         );
-                        ui.label("국번(0~31):");
+                        ui.label("국번(예:0, 0-9):");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.station_str)
-                                .desired_width(40.0),
+                                .desired_width(72.0),
                         );
                         ui.label("주기(ms):");
                         ui.add(
@@ -405,14 +641,69 @@ impl eframe::App for App {
                 });
             });
 
+            // ── Station selector bar (shown in multi-station mode) ────────
+            if self.is_multi_station() {
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("표시 국번:");
+                        let station_ids: Vec<(u8, StationLinkState, u64)> = self
+                            .stations
+                            .values()
+                            .map(|s| (s.station, s.link, s.engine.cut_count()))
+                            .collect();
+                        for (st_id, link, cuts) in station_ids {
+                            let selected = st_id == self.selected_station;
+                            let (dot, dot_color) = match link {
+                                StationLinkState::Ok => {
+                                    ("●", egui::Color32::from_rgb(0x27, 0xAE, 0x60))
+                                }
+                                StationLinkState::Warn => {
+                                    ("▲", egui::Color32::from_rgb(0xE6, 0x7E, 0x22))
+                                }
+                                StationLinkState::Waiting => {
+                                    ("○", egui::Color32::from_rgb(0x88, 0x88, 0x88))
+                                }
+                            };
+                            let text = egui::RichText::new(format!(
+                                "{} {}번 ({}회)",
+                                dot, st_id, cuts
+                            ))
+                            .color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                dot_color
+                            });
+                            let btn = egui::Button::new(text).fill(if selected {
+                                egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
+                            } else {
+                                egui::Color32::from_rgb(0xF0, 0xF0, 0xF0)
+                            });
+                            if ui.add(btn).clicked() {
+                                self.selected_station = st_id;
+                            }
+                        }
+                    });
+                });
+            }
+
             ui.add_space(6.0);
 
             // ── Section 2: 실시간 PLC 입출력 모니터 ────────────────────────
+            let is_multi = self.is_multi_station();
+            let sel_station = self.selected_station;
+            let (snap, d1_value) = match self.stations.get(&sel_station) {
+                Some(s) => (s.snapshot, s.d1_value),
+                None => (None, None),
+            };
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label("실시간 PLC 입출력 모니터 (공장에서 접점 확인용)");
+                let io_title = if is_multi {
+                    format!("실시간 PLC 입출력 모니터 [국번 {:02}] (공장에서 접점 확인용)", sel_station)
+                } else {
+                    "실시간 PLC 입출력 모니터 (공장에서 접점 확인용)".to_string()
+                };
+                ui.label(io_title);
                 ui.add_space(4.0);
-
-                let snap = self.snapshot;
 
                 // Row 1: P000~P00F
                 ui.horizontal(|ui| {
@@ -490,7 +781,7 @@ impl eframe::App for App {
                 });
 
                 // Row 4: D0001
-                let d1_label = match self.d1_value {
+                let d1_label = match d1_value {
                     Some(v) => format!("D0001 (공정 스텝): {}", v),
                     None => "D0001 (공정 스텝): -".to_string(),
                 };
@@ -500,92 +791,135 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 3: 타이머 시작 / 종료 신호 설정 ───────────────────
-            let prev_trigger = self.trigger_cfg.clone();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label("타이머 시작 / 종료 신호 설정 (확인한 접점을 선택하세요)");
-                ui.add_space(4.0);
+            let mut trigger_changed = false;
+            let mut apply_all_trigger: Option<TriggerConfig> = None;
+            let mut updated_trigger: Option<TriggerConfig> = None;
 
-                // Start signal
-                ui.horizontal(|ui| {
-                    ui.label("절단 시작 신호:");
-                    let start_idx = self.trigger_cfg.start_bit_idx.min(protocol::ALL_BITS.len() - 1);
-                    let mut sel = start_idx;
-                    egui::ComboBox::from_id_salt("start_bit")
-                        .selected_text(protocol::ALL_BITS[start_idx])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in protocol::ALL_BITS.iter().enumerate() {
-                                ui.selectable_value(&mut sel, i, *name);
+            if let Some(st_state) = self.stations.get_mut(&sel_station) {
+                let prev_trigger = st_state.trigger_cfg.clone();
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let trig_title = if is_multi {
+                        format!(
+                            "타이머 시작 / 종료 신호 설정 [국번 {:02} 전용] (호기별로 각각 다르게 저장됩니다)",
+                            sel_station
+                        )
+                    } else {
+                        "타이머 시작 / 종료 신호 설정 (확인한 접점을 선택하세요)".to_string()
+                    };
+                    ui.label(trig_title);
+                    ui.add_space(4.0);
+
+                    // Start signal
+                    ui.horizontal(|ui| {
+                        ui.label("절단 시작 신호:");
+                        let start_idx =
+                            st_state.trigger_cfg.start_bit_idx.min(protocol::ALL_BITS.len() - 1);
+                        let mut sel = start_idx;
+                        egui::ComboBox::from_id_salt(("start_bit", sel_station))
+                            .selected_text(protocol::ALL_BITS[start_idx])
+                            .show_ui(ui, |ui| {
+                                for (i, name) in protocol::ALL_BITS.iter().enumerate() {
+                                    ui.selectable_value(&mut sel, i, *name);
+                                }
+                            });
+                        st_state.trigger_cfg.start_bit_idx = sel;
+
+                        ui.label("  Edge:");
+                        let mut start_edge = st_state.trigger_cfg.start_edge;
+                        egui::ComboBox::from_id_salt(("start_edge", sel_station))
+                            .selected_text(start_edge.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut start_edge,
+                                    TriggerEdge::OnRising,
+                                    "ON 될 때",
+                                );
+                                ui.selectable_value(
+                                    &mut start_edge,
+                                    TriggerEdge::OnFalling,
+                                    "OFF 될 때",
+                                );
+                            });
+                        st_state.trigger_cfg.start_edge = start_edge;
+                    });
+
+                    // End signal
+                    ui.horizontal(|ui| {
+                        ui.label("절단 종료 신호:");
+                        let end_idx =
+                            st_state.trigger_cfg.end_bit_idx.min(protocol::ALL_BITS.len() - 1);
+                        let mut sel2 = end_idx;
+                        egui::ComboBox::from_id_salt(("end_bit", sel_station))
+                            .selected_text(protocol::ALL_BITS[end_idx])
+                            .show_ui(ui, |ui| {
+                                for (i, name) in protocol::ALL_BITS.iter().enumerate() {
+                                    ui.selectable_value(&mut sel2, i, *name);
+                                }
+                            });
+                        st_state.trigger_cfg.end_bit_idx = sel2;
+
+                        ui.label("  Edge:");
+                        let mut end_edge = st_state.trigger_cfg.end_edge;
+                        egui::ComboBox::from_id_salt(("end_edge", sel_station))
+                            .selected_text(end_edge.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut end_edge,
+                                    TriggerEdge::OnFalling,
+                                    "OFF 될 때",
+                                );
+                                ui.selectable_value(
+                                    &mut end_edge,
+                                    TriggerEdge::OnRising,
+                                    "ON 될 때",
+                                );
+                            });
+                        st_state.trigger_cfg.end_edge = end_edge;
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut st_state.trigger_cfg.auto_enabled,
+                            "자동 측정 활성화",
+                        );
+                        if is_multi {
+                            ui.add_space(12.0);
+                            if ui.button("현재 신호 설정을 전체 국번에 동일 적용").clicked() {
+                                apply_all_trigger = Some(st_state.trigger_cfg.clone());
                             }
-                        });
-                    self.trigger_cfg.start_bit_idx = sel;
-
-                    ui.label("  Edge:");
-                    let mut start_edge = self.trigger_cfg.start_edge;
-                    egui::ComboBox::from_id_salt("start_edge")
-                        .selected_text(start_edge.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut start_edge,
-                                TriggerEdge::OnRising,
-                                "ON 될 때",
-                            );
-                            ui.selectable_value(
-                                &mut start_edge,
-                                TriggerEdge::OnFalling,
-                                "OFF 될 때",
-                            );
-                        });
-                    self.trigger_cfg.start_edge = start_edge;
+                        }
+                    });
                 });
+                if st_state.trigger_cfg != prev_trigger {
+                    trigger_changed = true;
+                    updated_trigger = Some(st_state.trigger_cfg.clone());
+                }
+            }
 
-                // End signal
-                ui.horizontal(|ui| {
-                    ui.label("절단 종료 신호:");
-                    let end_idx = self.trigger_cfg.end_bit_idx.min(protocol::ALL_BITS.len() - 1);
-                    let mut sel2 = end_idx;
-                    egui::ComboBox::from_id_salt("end_bit")
-                        .selected_text(protocol::ALL_BITS[end_idx])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in protocol::ALL_BITS.iter().enumerate() {
-                                ui.selectable_value(&mut sel2, i, *name);
-                            }
-                        });
-                    self.trigger_cfg.end_bit_idx = sel2;
-
-                    ui.label("  Edge:");
-                    let mut end_edge = self.trigger_cfg.end_edge;
-                    egui::ComboBox::from_id_salt("end_edge")
-                        .selected_text(end_edge.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut end_edge,
-                                TriggerEdge::OnFalling,
-                                "OFF 될 때",
-                            );
-                            ui.selectable_value(
-                                &mut end_edge,
-                                TriggerEdge::OnRising,
-                                "ON 될 때",
-                            );
-                        });
-                    self.trigger_cfg.end_edge = end_edge;
-                });
-
-                ui.checkbox(
-                    &mut self.trigger_cfg.auto_enabled,
-                    "자동 측정 활성화",
-                );
-            });
-            if self.trigger_cfg != prev_trigger {
+            if let Some(all_cfg) = apply_all_trigger {
+                self.saved_config.default_trigger = all_cfg.clone();
+                for (&st_id, state) in self.stations.iter_mut() {
+                    state.trigger_cfg = all_cfg.clone();
+                    self.saved_config.set_trigger_for(st_id, all_cfg.clone());
+                }
+                self.persist_config();
+                self.push_log("신호 설정을 전체 국번에 동일 적용함");
+            } else if trigger_changed {
+                if let Some(cfg) = updated_trigger {
+                    self.saved_config.set_trigger_for(sel_station, cfg);
+                }
                 self.persist_config();
             }
 
             ui.add_space(6.0);
 
             // ── Section 4: 절단 타이머 ────────────────────────────────────
+            let (phase, elapsed) = match self.stations.get(&sel_station) {
+                Some(s) => (s.engine.phase(), s.engine.display_elapsed_secs()),
+                None => (cutting_timer::timer::TimerPhase::Idle, 0.0),
+            };
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    let phase = self.engine.phase();
                     let phase_color = match phase {
                         cutting_timer::timer::TimerPhase::Idle => {
                             egui::Color32::from_rgb(0x55, 0x55, 0x55)
@@ -597,9 +931,13 @@ impl eframe::App for App {
                             egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
                         }
                     };
-                    ui.colored_label(phase_color, phase.label());
+                    let phase_label = if is_multi {
+                        format!("[국번 {:02}] {}", sel_station, phase.label())
+                    } else {
+                        phase.label().to_string()
+                    };
+                    ui.colored_label(phase_color, phase_label);
 
-                    let elapsed = self.engine.display_elapsed_secs();
                     ui.label(
                         egui::RichText::new(format!("{:.2} 초", elapsed))
                             .size(38.0)
@@ -627,10 +965,23 @@ impl eframe::App for App {
 
             // ── Section 5: 절단 시간 기록 ──────────────────────────────────
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(format!(
-                    "절단 시간 기록 — 누적 {}회 (cutting_log.csv 자동 저장)",
-                    self.engine.cut_count()
-                ));
+                let cut_count = self
+                    .stations
+                    .get(&sel_station)
+                    .map(|s| s.engine.cut_count())
+                    .unwrap_or(0);
+                let hist_title = if is_multi {
+                    format!(
+                        "절단 시간 기록 [국번 {:02}] — 누적 {}회 ({} 통합 자동 저장)",
+                        sel_station, cut_count, self.csv_filename
+                    )
+                } else {
+                    format!(
+                        "절단 시간 기록 — 누적 {}회 ({} 자동 저장)",
+                        cut_count, self.csv_filename
+                    )
+                };
+                ui.label(hist_title);
                 ui.add_space(4.0);
 
                 // Fixed table header (outside ScrollArea::show_rows so virtual row offsets stay exact)
@@ -654,42 +1005,44 @@ impl eframe::App for App {
                 });
                 ui.separator();
 
-                let history = self.engine.history();
                 let table_height = 152.0;
-                egui::ScrollArea::vertical()
-                    .id_salt("history_scroll")
-                    .max_height(table_height)
-                    .show_rows(
-                        ui,
-                        24.0,
-                        history.len(),
-                        |ui, row_range| {
-                            for idx in row_range {
-                                let row = &history[idx];
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [80.0, 22.0],
-                                        egui::Label::new(format!("{}", row.count)),
-                                    );
-                                    ui.add_sized(
-                                        [160.0, 22.0],
-                                        egui::Label::new(&row.start_wall),
-                                    );
-                                    ui.add_sized(
-                                        [160.0, 22.0],
-                                        egui::Label::new(&row.end_wall),
-                                    );
-                                    ui.add_sized(
-                                        [100.0, 22.0],
-                                        egui::Label::new(format!(
-                                            "{:.2} 초",
-                                            row.elapsed_secs
-                                        )),
-                                    );
-                                });
-                            }
-                        },
-                    );
+                if let Some(st) = self.stations.get(&sel_station) {
+                    let history = st.engine.history();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("history_scroll", sel_station))
+                        .max_height(table_height)
+                        .show_rows(
+                            ui,
+                            24.0,
+                            history.len(),
+                            |ui, row_range| {
+                                for idx in row_range {
+                                    let row = &history[idx];
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [80.0, 22.0],
+                                            egui::Label::new(format!("{}", row.count)),
+                                        );
+                                        ui.add_sized(
+                                            [160.0, 22.0],
+                                            egui::Label::new(&row.start_wall),
+                                        );
+                                        ui.add_sized(
+                                            [160.0, 22.0],
+                                            egui::Label::new(&row.end_wall),
+                                        );
+                                        ui.add_sized(
+                                            [100.0, 22.0],
+                                            egui::Label::new(format!(
+                                                "{:.2} 초",
+                                                row.elapsed_secs
+                                            )),
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                }
             });
 
             ui.add_space(6.0);

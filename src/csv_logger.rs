@@ -1,13 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub const CSV_HEADERS: [&str; 4] = ["회차", "시작 시각", "종료 시각", "절단 시간(초)"];
+pub const CSV_HEADERS: [&str; 5] = ["국번", "회차", "시작 시각", "종료 시각", "절단 시간(초)"];
 pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsvRow {
+    pub station: u8,
     pub count: u64,
     pub start_wall: String,
     pub end_wall: String,
@@ -35,28 +36,6 @@ pub fn backup_log_path(log_path: &Path) -> PathBuf {
     }
 }
 
-/// Return the CSV path for a given PLC station.
-/// Single-station mode keeps `base_path` unchanged for full backward compatibility.
-/// Multi-station mode appends `_stNN` before the extension (e.g. `cutting_log_st00.csv`).
-pub fn station_log_path(base_path: &Path, station: u8, is_multi: bool) -> PathBuf {
-    if !is_multi {
-        return base_path.to_path_buf();
-    }
-    let stem = base_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cutting_log");
-    let ext = base_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("csv");
-    let file_name = format!("{}_st{:02}.{}", stem, station, ext);
-    match base_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(file_name),
-        _ => PathBuf::from(file_name),
-    }
-}
-
 fn open_csv_reader(log_path: &Path) -> std::io::Result<csv::Reader<BufReader<File>>> {
     let mut file = File::open(log_path)?;
     let mut bom_buf = [0u8; 3];
@@ -80,23 +59,46 @@ fn open_csv_reader(log_path: &Path) -> std::io::Result<csv::Reader<BufReader<Fil
         .from_reader(BufReader::new(file)))
 }
 
-pub fn load_last_cut_count(log_path: &Path) -> u64 {
-    let mut csv_reader = match open_csv_reader(log_path) {
-        Ok(r) => r,
-        Err(_) => return 0,
+pub fn load_last_cut_counts(log_path: &Path) -> BTreeMap<u8, u64> {
+    let mut counts: BTreeMap<u8, u64> = BTreeMap::new();
+    let Ok(rows) = read_data_rows(log_path) else {
+        return counts;
     };
-
-    let mut max_count: u64 = 0;
-    for record in csv_reader.records().flatten() {
-        if let Some(first) = record.get(0) {
-            if let Ok(val) = first.trim().parse::<u64>() {
-                if val > max_count {
-                    max_count = val;
-                }
-            }
+    for row in rows {
+        let entry = counts.entry(row.station).or_insert(0);
+        if row.count > *entry {
+            *entry = row.count;
         }
     }
-    max_count
+    counts
+}
+
+/// Return the highest `count` per station across both the primary CSV log and
+/// any unmerged `_backup.csv` left behind by a previous locked shutdown.
+pub fn load_last_cut_counts_with_backup(log_path: &Path) -> BTreeMap<u8, u64> {
+    let mut counts = load_last_cut_counts(log_path);
+    for (st, c) in load_last_cut_counts(&backup_log_path(log_path)) {
+        let entry = counts.entry(st).or_insert(0);
+        if c > *entry {
+            *entry = c;
+        }
+    }
+    counts
+}
+
+pub fn load_last_cut_count_for_station_with_backup(log_path: &Path, station: u8) -> u64 {
+    load_last_cut_counts_with_backup(log_path)
+        .get(&station)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub fn load_last_cut_count(log_path: &Path) -> u64 {
+    load_last_cut_counts(log_path)
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
 }
 
 /// Return the highest `count` across both the primary CSV log and any
@@ -113,29 +115,91 @@ fn read_data_rows(log_path: &Path) -> std::io::Result<Vec<CsvRow>> {
 
     for result in csv_reader.records() {
         let record = result?;
-        if record.len() < 4 {
-            continue;
+        if record.len() >= 5 {
+            let Ok(station) = record[0].trim().parse::<u8>() else {
+                continue; // skip header row ("국번")
+            };
+            if station > 31 {
+                continue;
+            }
+            let Ok(count) = record[1].trim().parse::<u64>() else {
+                continue;
+            };
+            let elapsed_secs = record[4].trim().parse::<f64>().unwrap_or(0.0);
+            rows.push(CsvRow {
+                station,
+                count,
+                start_wall: record[2].to_string(),
+                end_wall: record[3].to_string(),
+                elapsed_secs,
+            });
+        } else if record.len() == 4 {
+            // Legacy 4-column format: 회차, 시작 시각, 종료 시각, 절단 시간(초)
+            let Ok(count) = record[0].trim().parse::<u64>() else {
+                continue; // skip header row ("회차")
+            };
+            let elapsed_secs = record[3].trim().parse::<f64>().unwrap_or(0.0);
+            rows.push(CsvRow {
+                station: 0,
+                count,
+                start_wall: record[1].to_string(),
+                end_wall: record[2].to_string(),
+                elapsed_secs,
+            });
         }
-        let Ok(count) = record[0].trim().parse::<u64>() else {
-            continue; // skip header row ("회차")
-        };
-        let elapsed_secs = record[3].trim().parse::<f64>().unwrap_or(0.0);
-        rows.push(CsvRow {
-            count,
-            start_wall: record[1].to_string(),
-            end_wall: record[2].to_string(),
-            elapsed_secs,
-        });
     }
 
     Ok(rows)
 }
 
-fn write_rows_to_file(log_path: &Path, rows: &[CsvRow]) -> std::io::Result<()> {
-    let needs_header = match std::fs::metadata(log_path) {
-        Ok(m) => m.len() == 0,
-        Err(_) => true, // file does not exist
+fn has_legacy_4col_header(log_path: &Path) -> bool {
+    let Ok(mut reader) = open_csv_reader(log_path) else {
+        return false;
     };
+    if let Some(Ok(first)) = reader.records().next() {
+        return first.len() == 4 && first.get(0).map(|s| s.trim()) == Some("회차");
+    }
+    false
+}
+
+fn write_rows_to_file(log_path: &Path, rows: &[CsvRow]) -> std::io::Result<()> {
+    let file_exists_nonempty = match std::fs::metadata(log_path) {
+        Ok(m) => m.len() > 0,
+        Err(_) => false,
+    };
+
+    if file_exists_nonempty && has_legacy_4col_header(log_path) {
+        // Upgrade legacy 4-column CSV to 5-column unified format (assigning old rows to station 0).
+        // Opening with write(true).truncate(true) fails safely before truncating if locked by Excel.
+        let existing_rows = read_data_rows(log_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(log_path)?;
+        file.write_all(&UTF8_BOM)?;
+
+        let mut writer = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(&mut file);
+        writer.write_record(CSV_HEADERS)?;
+
+        for row in existing_rows.iter().chain(rows.iter()) {
+            let station_str = row.station.to_string();
+            let count_str = row.count.to_string();
+            let elapsed_str = format!("{:.2}", row.elapsed_secs);
+            writer.write_record([
+                station_str.as_str(),
+                count_str.as_str(),
+                row.start_wall.as_str(),
+                row.end_wall.as_str(),
+                elapsed_str.as_str(),
+            ])?;
+        }
+        writer.flush()?;
+        return Ok(());
+    }
+
+    let needs_header = !file_exists_nonempty;
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -155,9 +219,11 @@ fn write_rows_to_file(log_path: &Path, rows: &[CsvRow]) -> std::io::Result<()> {
     }
 
     for row in rows {
+        let station_str = row.station.to_string();
         let count_str = row.count.to_string();
         let elapsed_str = format!("{:.2}", row.elapsed_secs);
         writer.write_record([
+            station_str.as_str(),
             count_str.as_str(),
             row.start_wall.as_str(),
             row.end_wall.as_str(),
@@ -225,16 +291,21 @@ impl CsvLogger {
         }
 
         // Deduplicate against rows already present in main CSV (idempotent recovery)
-        let existing_keys: HashSet<(u64, String, String)> = read_data_rows(&self.log_path)
+        let existing_keys: HashSet<(u8, u64, String, String)> = read_data_rows(&self.log_path)
             .unwrap_or_default()
             .into_iter()
-            .map(|r| (r.count, r.start_wall, r.end_wall))
+            .map(|r| (r.station, r.count, r.start_wall, r.end_wall))
             .collect();
 
         let rows_to_merge: Vec<CsvRow> = backup_rows
             .into_iter()
             .filter(|r| {
-                !existing_keys.contains(&(r.count, r.start_wall.clone(), r.end_wall.clone()))
+                !existing_keys.contains(&(
+                    r.station,
+                    r.count,
+                    r.start_wall.clone(),
+                    r.end_wall.clone(),
+                ))
             })
             .collect();
 
@@ -363,8 +434,9 @@ mod tests {
         p
     }
 
-    fn make_row(count: u64, start: &str, end: &str, secs: f64) -> CsvRow {
+    fn make_row(station: u8, count: u64, start: &str, end: &str, secs: f64) -> CsvRow {
         CsvRow {
+            station,
             count,
             start_wall: start.to_string(),
             end_wall: end.to_string(),
@@ -377,8 +449,8 @@ mod tests {
         let path = temp_path("csv_logger_test_1.csv");
         let mut logger = CsvLogger::new(path.clone());
 
-        let row1 = make_row(1, "2024-01-01 10:00:00", "2024-01-01 10:00:05", 5.12);
-        let row2 = make_row(2, "2024-01-01 11:00:00", "2024-01-01 11:00:03", 3.45);
+        let row1 = make_row(0, 1, "2024-01-01 10:00:00", "2024-01-01 10:00:05", 5.12);
+        let row2 = make_row(2, 2, "2024-01-01 11:00:00", "2024-01-01 11:00:03", 3.45);
 
         logger.enqueue_and_flush(row1.clone());
         logger.enqueue_and_flush(row2.clone());
@@ -392,7 +464,8 @@ mod tests {
         // Parse content after BOM
         let content = String::from_utf8_lossy(&raw[3..]).to_string();
 
-        // Should contain header
+        // Should contain 5-column header
+        assert!(content.contains("국번"), "should contain header '국번'");
         assert!(
             content.contains("회차"),
             "should contain header '회차', got: {}",
@@ -412,8 +485,8 @@ mod tests {
         );
 
         // Should contain data rows with CRLF
-        assert!(content.contains("1,"), "should contain first row count");
-        assert!(content.contains("2,"), "should contain second row count");
+        assert!(content.contains("0,1,"), "should contain first row station+count");
+        assert!(content.contains("2,2,"), "should contain second row station+count");
         assert!(content.contains("5.12"), "should contain elapsed time");
         assert!(content.contains("3.45"), "should contain elapsed time");
 
@@ -432,11 +505,11 @@ mod tests {
         let mut logger = CsvLogger::new(path.clone());
 
         // First batch
-        let row1 = make_row(1, "2024-01-01 10:00:00", "2024-01-01 10:00:05", 5.0);
+        let row1 = make_row(0, 1, "2024-01-01 10:00:00", "2024-01-01 10:00:05", 5.0);
         logger.enqueue_and_flush(row1);
 
         // Second batch
-        let row2 = make_row(2, "2024-01-01 11:00:00", "2024-01-01 11:00:03", 3.0);
+        let row2 = make_row(1, 2, "2024-01-01 11:00:00", "2024-01-01 11:00:03", 3.0);
         logger.enqueue_and_flush(row2);
 
         let raw = fs::read(&path).expect("file should exist");
@@ -450,8 +523,8 @@ mod tests {
         assert_eq!(header_count, 1, "header should appear exactly once");
 
         // Both rows present
-        assert!(content.contains("1,"));
-        assert!(content.contains("2,"));
+        assert!(content.contains("0,1,"));
+        assert!(content.contains("1,2,"));
 
         fs::remove_file(&path).ok();
     }
@@ -465,14 +538,114 @@ mod tests {
 
         // Write some rows
         let mut logger = CsvLogger::new(path.clone());
-        logger.enqueue_and_flush(make_row(5, "a", "b", 1.0));
-        logger.enqueue_and_flush(make_row(12, "c", "d", 2.0));
-        logger.enqueue_and_flush(make_row(3, "e", "f", 3.0));
+        logger.enqueue_and_flush(make_row(0, 5, "a", "b", 1.0));
+        logger.enqueue_and_flush(make_row(1, 12, "c", "d", 2.0));
+        logger.enqueue_and_flush(make_row(0, 3, "e", "f", 3.0));
 
         let max = load_last_cut_count(&path);
         assert_eq!(max, 12, "should return maximum count across rows");
+        let per_st = load_last_cut_counts(&path);
+        assert_eq!(per_st.get(&0).copied(), Some(5));
+        assert_eq!(per_st.get(&1).copied(), Some(12));
 
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn per_station_counts_with_backup_merge() {
+        let path = temp_path("csv_logger_test_per_st.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
+
+        write_rows_to_file(
+            &path,
+            &[
+                make_row(0, 10, "t0", "t1", 3.0),
+                make_row(1, 4, "t0", "t1", 2.5),
+                make_row(2, 7, "t0", "t1", 4.0),
+            ],
+        )
+        .unwrap();
+        write_rows_to_file(
+            &bpath,
+            &[
+                make_row(0, 11, "t2", "t3", 3.1),
+                make_row(2, 6, "t2", "t3", 3.9),
+            ],
+        )
+        .unwrap();
+
+        let counts = load_last_cut_counts_with_backup(&path);
+        assert_eq!(counts.get(&0).copied(), Some(11));
+        assert_eq!(counts.get(&1).copied(), Some(4));
+        assert_eq!(counts.get(&2).copied(), Some(7));
+        assert_eq!(load_last_cut_count_for_station_with_backup(&path, 1), 4);
+        assert_eq!(load_last_cut_count_for_station_with_backup(&path, 9), 0);
+
+        fs::remove_file(&path).ok();
+        fs::remove_file(&bpath).ok();
+    }
+
+    #[test]
+    fn legacy_4col_csv_upgrades_automatically_on_append() {
+        let path = temp_path("csv_logger_test_legacy.csv");
+        let mut legacy_bytes = Vec::new();
+        legacy_bytes.extend_from_slice(&UTF8_BOM);
+        legacy_bytes.extend_from_slice(
+            "회차,시작 시각,종료 시각,절단 시간(초)\r\n1,2024-01-01 09:00:00,2024-01-01 09:00:03,3.20\r\n"
+                .as_bytes(),
+        );
+        fs::write(&path, legacy_bytes).unwrap();
+
+        assert_eq!(load_last_cut_count_for_station_with_backup(&path, 0), 1);
+
+        let mut logger = CsvLogger::new(path.clone());
+        logger.enqueue_and_flush(make_row(2, 1, "2024-01-01 09:01:00", "2024-01-01 09:01:04", 4.10));
+
+        let rows = read_data_rows(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].station, 0);
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[1].station, 2);
+        assert_eq!(rows[1].count, 1);
+
+        let content = String::from_utf8_lossy(&fs::read(&path).unwrap()[3..]).to_string();
+        assert!(content.starts_with("국번,회차,시작 시각,종료 시각,절단 시간(초)\r\n"));
+
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn backup_dedup_keeps_different_stations_same_count_and_timestamp() {
+        let path = temp_path("csv_logger_test_dedup_station.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
+
+        write_rows_to_file(
+            &path,
+            &[make_row(0, 1, "2024-01-01 10:00:00", "2024-01-01 10:00:03", 3.0)],
+        )
+        .unwrap();
+        write_rows_to_file(
+            &bpath,
+            &[
+                make_row(0, 1, "2024-01-01 10:00:00", "2024-01-01 10:00:03", 3.0), // duplicate
+                make_row(1, 1, "2024-01-01 10:00:00", "2024-01-01 10:00:03", 3.0), // different station!
+            ],
+        )
+        .unwrap();
+
+        let mut logger = CsvLogger::new(path.clone());
+        let msg = logger.recover_backup();
+        assert!(msg.as_deref().is_some_and(|m| m.contains("1건")));
+
+        let rows = read_data_rows(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].station, 0);
+        assert_eq!(rows[1].station, 1);
+
+        fs::remove_file(&path).ok();
+        fs::remove_file(&bpath).ok();
     }
 
     #[test]
@@ -514,7 +687,7 @@ mod tests {
         let _ = fs::remove_file(&bpath);
 
         let mut logger = CsvLogger::new(path.clone());
-        logger.enqueue_and_flush(make_row(100, "t0", "t1", 3.0));
+        logger.enqueue_and_flush(make_row(0, 100, "t0", "t1", 3.0));
         assert_eq!(load_last_cut_count(&path), 100);
 
         #[cfg(windows)]
@@ -522,7 +695,7 @@ mod tests {
             // Lock main CSV exclusively like Excel
             let lock_guard = lock_file_exclusively(&path);
 
-            let warn = logger.enqueue_and_flush(make_row(101, "t2", "t3", 3.1));
+            let warn = logger.enqueue_and_flush(make_row(0, 101, "t2", "t3", 3.1));
             assert!(
                 warn.as_deref().is_some_and(|m| m.contains("잠금")),
                 "expected lock warning, got: {:?}",
@@ -557,7 +730,7 @@ mod tests {
             // Fallback non-Windows check: make path a directory so open fails
             let _ = fs::remove_file(&path);
             fs::create_dir_all(&path).unwrap();
-            let warn = logger.enqueue_and_flush(make_row(101, "t2", "t3", 3.1));
+            let warn = logger.enqueue_and_flush(make_row(0, 101, "t2", "t3", 3.1));
             assert!(warn.is_some());
             logger.flush_or_backup();
             assert!(bpath.exists());
@@ -586,7 +759,7 @@ mod tests {
         let mut logger = CsvLogger::new(path.clone());
 
         // Write a row successfully
-        let msg = logger.enqueue_and_flush(make_row(1, "a", "b", 1.0));
+        let msg = logger.enqueue_and_flush(make_row(0, 1, "a", "b", 1.0));
         assert!(msg.is_none(), "first flush should succeed silently");
 
         #[cfg(windows)]
@@ -594,10 +767,10 @@ mod tests {
             let lock_guard = lock_file_exclusively(&path);
 
             // First locked write warns once
-            let warn1 = logger.enqueue_and_flush(make_row(2, "c", "d", 2.0));
+            let warn1 = logger.enqueue_and_flush(make_row(0, 2, "c", "d", 2.0));
             assert!(warn1.as_deref().is_some_and(|m| m.contains("임시 대기 중")));
             // Second locked write suppresses duplicate warning
-            let warn2 = logger.enqueue_and_flush(make_row(3, "e", "f", 3.0));
+            let warn2 = logger.enqueue_and_flush(make_row(0, 3, "e", "f", 3.0));
             assert!(warn2.is_none(), "duplicate lock warning must be suppressed");
             assert_eq!(logger.pending_len(), 2);
 

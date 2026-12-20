@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,8 @@ pub struct AppConfig {
     pub port: u16,
     pub stations: Vec<u8>,
     pub poll_ms: u64,
-    pub trigger: TriggerConfig,
+    pub default_trigger: TriggerConfig,
+    pub station_triggers: BTreeMap<u8, TriggerConfig>,
 }
 
 impl Default for AppConfig {
@@ -29,7 +31,8 @@ impl Default for AppConfig {
             port: protocol::DEFAULT_PORT,
             stations: vec![protocol::DEFAULT_STATION],
             poll_ms: protocol::DEFAULT_POLL_MS,
-            trigger: TriggerConfig::default(),
+            default_trigger: TriggerConfig::default(),
+            station_triggers: BTreeMap::new(),
         }
     }
 }
@@ -46,18 +49,32 @@ impl AppConfig {
         fs::write(path, self.to_ini_string())
     }
 
+    pub fn trigger_for(&self, station: u8) -> TriggerConfig {
+        self.station_triggers
+            .get(&station)
+            .cloned()
+            .unwrap_or_else(|| self.default_trigger.clone())
+    }
+
+    pub fn set_trigger_for(&mut self, station: u8, trigger: TriggerConfig) {
+        self.station_triggers.insert(station, trigger.clone());
+        if self.stations.len() == 1 && self.stations[0] == station {
+            self.default_trigger = trigger;
+        }
+    }
+
     pub fn to_ini_string(&self) -> String {
         let start_bit = protocol::ALL_BITS
-            .get(self.trigger.start_bit_idx)
+            .get(self.default_trigger.start_bit_idx)
             .copied()
             .unwrap_or("P040");
         let end_bit = protocol::ALL_BITS
-            .get(self.trigger.end_bit_idx)
+            .get(self.default_trigger.end_bit_idx)
             .copied()
             .unwrap_or("P040");
 
         let station_spec = protocol::format_stations(&self.stations);
-        format!(
+        let mut out = format!(
             "# MASTER-K80S 절단 시간 측정기 설정 파일\r\n\
              host = {}\r\n\
              port = {}\r\n\
@@ -72,28 +89,110 @@ impl AppConfig {
             self.port,
             station_spec,
             self.poll_ms,
-            self.trigger.auto_enabled,
+            self.default_trigger.auto_enabled,
             start_bit,
-            self.trigger.start_edge.as_config_str(),
+            self.default_trigger.start_edge.as_config_str(),
             end_bit,
-            self.trigger.end_edge.as_config_str(),
-        )
+            self.default_trigger.end_edge.as_config_str(),
+        );
+
+        for (&st, trig) in &self.station_triggers {
+            let st_start = protocol::ALL_BITS
+                .get(trig.start_bit_idx)
+                .copied()
+                .unwrap_or("P040");
+            let st_end = protocol::ALL_BITS
+                .get(trig.end_bit_idx)
+                .copied()
+                .unwrap_or("P040");
+            out.push_str(&format!(
+                "\r\n[station.{}]\r\n\
+                 auto_enabled = {}\r\n\
+                 start_bit = {}\r\n\
+                 start_edge = {}\r\n\
+                 end_bit = {}\r\n\
+                 end_edge = {}\r\n",
+                st,
+                trig.auto_enabled,
+                st_start,
+                trig.start_edge.as_config_str(),
+                st_end,
+                trig.end_edge.as_config_str(),
+            ));
+        }
+
+        out
+    }
+
+    fn apply_trigger_kv(trig: &mut TriggerConfig, key: &str, val: &str) {
+        match key {
+            "auto_enabled" => match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => trig.auto_enabled = true,
+                "false" | "0" | "no" => trig.auto_enabled = false,
+                _ => {}
+            },
+            "start_bit" => {
+                if let Some(idx) = protocol::bit_index(val) {
+                    trig.start_bit_idx = idx;
+                }
+            }
+            "start_edge" => {
+                if let Some(edge) = TriggerEdge::from_config_str(val) {
+                    trig.start_edge = edge;
+                }
+            }
+            "end_bit" => {
+                if let Some(idx) = protocol::bit_index(val) {
+                    trig.end_bit_idx = idx;
+                }
+            }
+            "end_edge" => {
+                if let Some(edge) = TriggerEdge::from_config_str(val) {
+                    trig.end_edge = edge;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn from_ini_str(raw: &str) -> Self {
         let mut cfg = Self::default();
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let mut current_station: Option<u8> = None;
 
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let inner = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+                if let Some(rest) = inner.strip_prefix("station.") {
+                    if let Ok(st) = rest.trim().parse::<u8>() {
+                        if st <= 31 {
+                            current_station = Some(st);
+                            let default_trig = cfg.default_trigger.clone();
+                            cfg.station_triggers.entry(st).or_insert(default_trig);
+                            continue;
+                        }
+                    }
+                }
+                current_station = None;
+                continue;
+            }
+
             let Some((key, val)) = trimmed.split_once('=') else {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
             let val = val.trim();
+
+            if let Some(st) = current_station {
+                let default_trig = cfg.default_trigger.clone();
+                let entry = cfg.station_triggers.entry(st).or_insert(default_trig);
+                Self::apply_trigger_kv(entry, &key, val);
+                continue;
+            }
 
             match key.as_str() {
                 "host" => {
@@ -120,32 +219,7 @@ impl AppConfig {
                         }
                     }
                 }
-                "auto_enabled" => match val.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" => cfg.trigger.auto_enabled = true,
-                    "false" | "0" | "no" => cfg.trigger.auto_enabled = false,
-                    _ => {}
-                },
-                "start_bit" => {
-                    if let Some(idx) = protocol::bit_index(val) {
-                        cfg.trigger.start_bit_idx = idx;
-                    }
-                }
-                "start_edge" => {
-                    if let Some(edge) = TriggerEdge::from_config_str(val) {
-                        cfg.trigger.start_edge = edge;
-                    }
-                }
-                "end_bit" => {
-                    if let Some(idx) = protocol::bit_index(val) {
-                        cfg.trigger.end_bit_idx = idx;
-                    }
-                }
-                "end_edge" => {
-                    if let Some(edge) = TriggerEdge::from_config_str(val) {
-                        cfg.trigger.end_edge = edge;
-                    }
-                }
-                _ => {}
+                other => Self::apply_trigger_kv(&mut cfg.default_trigger, other, val),
             }
         }
 
@@ -164,13 +238,14 @@ mod tests {
             port: 9001,
             stations: vec![0, 1, 2, 5],
             poll_ms: 150,
-            trigger: TriggerConfig {
+            default_trigger: TriggerConfig {
                 auto_enabled: false,
-                start_bit_idx: 3,  // P003
+                start_bit_idx: 3, // P003
                 start_edge: TriggerEdge::OnRising,
-                end_bit_idx: 34,   // P042
+                end_bit_idx: 34, // P042
                 end_edge: TriggerEdge::OnFalling,
             },
+            station_triggers: BTreeMap::new(),
         };
 
         let text = cfg.to_ini_string();
@@ -180,6 +255,52 @@ mod tests {
 
         let parsed = AppConfig::from_ini_str(&text);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn per_station_trigger_roundtrip_and_inheritance() {
+        let mut cfg = AppConfig {
+            host: "192.168.0.24".to_string(),
+            port: 8899,
+            stations: vec![0, 1, 2, 3],
+            poll_ms: 100,
+            default_trigger: TriggerConfig {
+                auto_enabled: true,
+                start_bit_idx: 32, // P040
+                start_edge: TriggerEdge::OnRising,
+                end_bit_idx: 32, // P040
+                end_edge: TriggerEdge::OnFalling,
+            },
+            station_triggers: BTreeMap::new(),
+        };
+
+        let t0 = TriggerConfig {
+            auto_enabled: true,
+            start_bit_idx: 0, // P000
+            start_edge: TriggerEdge::OnRising,
+            end_bit_idx: 1, // P001
+            end_edge: TriggerEdge::OnFalling,
+        };
+        let t1 = TriggerConfig {
+            auto_enabled: false,
+            start_bit_idx: 33, // P041
+            start_edge: TriggerEdge::OnFalling,
+            end_bit_idx: 34, // P042
+            end_edge: TriggerEdge::OnRising,
+        };
+        cfg.set_trigger_for(0, t0.clone());
+        cfg.set_trigger_for(1, t1.clone());
+
+        let text = cfg.to_ini_string();
+        assert!(text.contains("[station.0]"));
+        assert!(text.contains("[station.1]"));
+
+        let parsed = AppConfig::from_ini_str(&text);
+        assert_eq!(parsed.trigger_for(0), t0);
+        assert_eq!(parsed.trigger_for(1), t1);
+        // Unconfigured station 2 & 3 inherit default_trigger
+        assert_eq!(parsed.trigger_for(2), cfg.default_trigger);
+        assert_eq!(parsed.trigger_for(3), cfg.default_trigger);
     }
 
     #[test]
@@ -199,9 +320,18 @@ mod tests {
         assert_eq!(parsed.port, def.port);
         assert_eq!(parsed.stations, def.stations);
         assert_eq!(parsed.poll_ms, def.poll_ms);
-        assert_eq!(parsed.trigger.start_bit_idx, def.trigger.start_bit_idx);
-        assert_eq!(parsed.trigger.end_edge, def.trigger.end_edge);
+        assert_eq!(
+            parsed.default_trigger.start_bit_idx,
+            def.default_trigger.start_bit_idx
+        );
+        assert_eq!(
+            parsed.default_trigger.end_edge,
+            def.default_trigger.end_edge
+        );
         // Valid lowercase bit should still parse cleanly
-        assert_eq!(parsed.trigger.end_bit_idx, protocol::bit_index("P01A").unwrap());
+        assert_eq!(
+            parsed.default_trigger.end_bit_idx,
+            protocol::bit_index("P01A").unwrap()
+        );
     }
 }

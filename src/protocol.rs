@@ -168,6 +168,39 @@ pub fn has_complete_rss_frame(buf: &[u8]) -> bool {
     false
 }
 
+/// Return `true` when the buffer contains at least one complete,
+/// structurally plausible rSS response frame matching `expected_station`.
+///
+/// Prevents delayed frames from a previous station on a shared RS-485 bus
+/// from prematurely terminating the current station's read loop.
+pub fn has_complete_rss_frame_for_station(buf: &[u8], expected_station: u8) -> bool {
+    let mut search_start = 0;
+    while let Some(rel_etx) = buf[search_start..].iter().position(|&c| c == ETX) {
+        let etx_abs = search_start + rel_etx;
+        if let Some(rel_hdr) = buf[search_start..etx_abs]
+            .iter()
+            .rposition(|&b| b == ACK || b == NAK)
+        {
+            let hdr_abs = search_start + rel_hdr;
+            let payload = &buf[hdr_abs + 1..etx_abs];
+            if payload.len() >= 5
+                && payload.iter().all(|b| b.is_ascii_graphic())
+                && buf.len() >= etx_abs + 3
+            {
+                let station_match = std::str::from_utf8(&payload[0..2])
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    == Some(expected_station);
+                if station_match {
+                    return true;
+                }
+            }
+        }
+        search_start = etx_abs + 1;
+    }
+    false
+}
+
 // ── Response parser ──────────────────────────────────────────────────
 
 /// Parse a single candidate `(hdr_idx, etx_idx)` rSS response slice.
@@ -972,5 +1005,22 @@ mod tests {
         assert!(!snap.bit("가나다라"));
         assert_eq!(bit_index("p040"), Some(32));
         assert_eq!(bit_index("P999"), None);
+    }
+
+    #[test]
+    fn test_has_complete_frame_for_station_ignores_stale_other_station() {
+        let st1 = build_rss_ack(1, &[1, 2, 3, 4], true, 'r');
+        let st2 = build_rss_ack(2, &[5, 6, 7, 8], true, 'r');
+
+        assert!(!has_complete_rss_frame_for_station(&st1, 2));
+        assert!(has_complete_rss_frame_for_station(&st1, 1));
+
+        let mut combined = st1.clone();
+        combined.extend_from_slice(&st2);
+        assert!(has_complete_rss_frame_for_station(&combined, 2));
+        assert_eq!(
+            parse_rss_response(&combined, 2, 4).unwrap(),
+            vec![5, 6, 7, 8]
+        );
     }
 }
