@@ -426,11 +426,122 @@ pub fn decode_poll_words(words: &[u16]) -> Option<PlcSnapshot> {
     })
 }
 
+// ── Station list parsing & formatting ────────────────────────────────
+
+/// Parse a station list specification such as `"0"`, `"0,1,2"`, `"0-9"`, or `"0-2,5,8-9"`.
+/// Returns a sorted, deduplicated list of MASTER-K station numbers in `0..=31`.
+pub fn parse_stations(spec: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("MASTER-K 국번을 입력하세요 (예: 0 또는 0-9 또는 0,1,2).".into());
+    }
+
+    let mut present = [false; 32];
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("국번 목록 형식이 올바르지 않습니다 (예: 0-9 또는 0,1,2).".into());
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: i64 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| "포트, 국번, 주기는 숫자여야 합니다.".to_string())?;
+            let end: i64 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| "포트, 국번, 주기는 숫자여야 합니다.".to_string())?;
+            if !(0..=31).contains(&start) || !(0..=31).contains(&end) {
+                return Err("MASTER-K 국번은 0~31 범위여야 합니다.".into());
+            }
+            if start > end {
+                return Err(format!("국번 범위가 올바르지 않습니다: {}-{}", start, end));
+            }
+            for s in start..=end {
+                present[s as usize] = true;
+            }
+        } else {
+            let s: i64 = token
+                .parse()
+                .map_err(|_| "포트, 국번, 주기는 숫자여야 합니다.".to_string())?;
+            if !(0..=31).contains(&s) {
+                return Err("MASTER-K 국번은 0~31 범위여야 합니다.".into());
+            }
+            present[s as usize] = true;
+        }
+    }
+
+    let stations: Vec<u8> = present
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| if on { Some(i as u8) } else { None })
+        .collect();
+
+    if stations.is_empty() {
+        return Err("MASTER-K 국번을 1개 이상 입력하세요.".into());
+    }
+
+    Ok(stations)
+}
+
+/// Format a sorted slice of station numbers compactly (e.g. `[0,1,2,5]` -> `"0-2,5"`).
+pub fn format_stations(stations: &[u8]) -> String {
+    if stations.is_empty() {
+        return String::new();
+    }
+    let mut sorted = stations.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+
+    for &s in &sorted[1..] {
+        if s == end + 1 {
+            end = s;
+        } else {
+            if start == end {
+                parts.push(format!("{}", start));
+            } else {
+                parts.push(format!("{}-{}", start, end));
+            }
+            start = s;
+            end = s;
+        }
+    }
+    if start == end {
+        parts.push(format!("{}", start));
+    } else {
+        parts.push(format!("{}-{}", start, end));
+    }
+
+    parts.join(",")
+}
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_and_format_stations() {
+        assert_eq!(parse_stations("0").unwrap(), vec![0]);
+        assert_eq!(parse_stations(" 0, 2, 1, 2 ").unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            parse_stations("0-9").unwrap(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(parse_stations("0-2, 5, 8-9").unwrap(), vec![0, 1, 2, 5, 8, 9]);
+        assert_eq!(format_stations(&[0]), "0");
+        assert_eq!(format_stations(&[0, 1, 2, 5, 8, 9]), "0-2,5,8-9");
+        assert!(parse_stations("").is_err());
+        assert!(parse_stations("32").is_err());
+        assert!(parse_stations("5-2").is_err());
+        assert!(parse_stations("0,,1").is_err());
+        assert!(parse_stations("abc").is_err());
+    }
 
     // ── calc_bcc ─────────────────────────────────────────────────────
 
