@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const CSV_HEADERS: [&str; 4] = ["회차", "시작 시각", "종료 시각", "절단 시간(초)"];
@@ -34,124 +35,114 @@ pub fn backup_log_path(log_path: &Path) -> PathBuf {
     }
 }
 
+fn open_csv_reader(log_path: &Path) -> std::io::Result<csv::Reader<BufReader<File>>> {
+    let mut file = File::open(log_path)?;
+    let mut bom_buf = [0u8; 3];
+    let mut filled = 0usize;
+    while filled < 3 {
+        match file.read(&mut bom_buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    let has_bom = filled == 3 && bom_buf == UTF8_BOM;
+    if has_bom {
+        file.seek(SeekFrom::Start(3))?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+    }
+
+    Ok(csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(BufReader::new(file)))
+}
+
 pub fn load_last_cut_count(log_path: &Path) -> u64 {
-    let file = match File::open(log_path) {
-        Ok(f) => f,
+    let mut csv_reader = match open_csv_reader(log_path) {
+        Ok(r) => r,
         Err(_) => return 0,
     };
-    let mut reader = BufReader::new(file);
-    let mut first_line = String::new();
-    if reader.read_line(&mut first_line).is_err() {
-        return 0;
-    }
-    // Seek back to beginning and strip BOM if present
-    let mut reader = BufReader::new(
-        match OpenOptions::new().read(true).open(log_path) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        },
-    );
-    // Peek at first 3 bytes for BOM
-    let mut bom_buf = [0u8; 3];
-    let has_bom = {
-        let pos = match reader.seek(SeekFrom::Start(0)) {
-            Ok(p) => p,
-            Err(_) => return 0,
-        };
-        let n = match reader.read(&mut bom_buf) {
-            Ok(n) => n,
-            Err(_) => return 0,
-        };
-        if pos == 0 && n == 3 && bom_buf == UTF8_BOM {
-            true
-        } else {
-            false
-        }
-    };
-    if has_bom {
-        let _ = reader.seek(SeekFrom::Start(3));
-    } else {
-        let _ = reader.seek(SeekFrom::Start(0));
-    }
-
-    let mut csv_reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .from_reader(reader);
 
     let mut max_count: u64 = 0;
-    for result in csv_reader.records() {
-        let record = match result {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if record.is_empty() {
-            continue;
-        }
-        let first = record[0].trim();
-        if let Ok(val) = first.parse::<u64>() {
-            if val > max_count {
-                max_count = val;
+    for record in csv_reader.records().flatten() {
+        if let Some(first) = record.get(0) {
+            if let Ok(val) = first.trim().parse::<u64>() {
+                if val > max_count {
+                    max_count = val;
+                }
             }
         }
     }
     max_count
 }
 
-fn write_rows_to_file(
-    log_path: &Path,
-    rows: &[CsvRow],
-) -> std::io::Result<()> {
-    let needs_header = {
-        let meta = std::fs::metadata(log_path);
-        match meta {
-            Ok(m) => m.len() == 0,
-            Err(_) => true, // file does not exist
+/// Return the highest `count` across both the primary CSV log and any
+/// unmerged `_backup.csv` left behind by a previous locked shutdown.
+pub fn load_last_cut_count_with_backup(log_path: &Path) -> u64 {
+    let main_max = load_last_cut_count(log_path);
+    let backup_max = load_last_cut_count(&backup_log_path(log_path));
+    main_max.max(backup_max)
+}
+
+fn read_data_rows(log_path: &Path) -> std::io::Result<Vec<CsvRow>> {
+    let mut csv_reader = open_csv_reader(log_path)?;
+    let mut rows = Vec::new();
+
+    for result in csv_reader.records() {
+        let record = result?;
+        if record.len() < 4 {
+            continue;
         }
+        let Ok(count) = record[0].trim().parse::<u64>() else {
+            continue; // skip header row ("회차")
+        };
+        let elapsed_secs = record[3].trim().parse::<f64>().unwrap_or(0.0);
+        rows.push(CsvRow {
+            count,
+            start_wall: record[1].to_string(),
+            end_wall: record[2].to_string(),
+            elapsed_secs,
+        });
+    }
+
+    Ok(rows)
+}
+
+fn write_rows_to_file(log_path: &Path, rows: &[CsvRow]) -> std::io::Result<()> {
+    let needs_header = match std::fs::metadata(log_path) {
+        Ok(m) => m.len() == 0,
+        Err(_) => true, // file does not exist
     };
 
     let mut file = OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(log_path)?;
 
     if needs_header {
-        // Write UTF-8 BOM
         file.write_all(&UTF8_BOM)?;
-        // Write header row with CRLF
-        let mut writer = csv::WriterBuilder::new()
-            .terminator(csv::Terminator::CRLF)
-            .from_writer(&mut file);
-        writer.write_record(&CSV_HEADERS)?;
-        // Write data rows
-        for row in rows {
-            let count_str = row.count.to_string();
-            let elapsed_str = format!("{:.2}", row.elapsed_secs);
-            writer.write_record(&[
-                count_str.as_str(),
-                row.start_wall.as_str(),
-                row.end_wall.as_str(),
-                elapsed_str.as_str(),
-            ])?;
-        }
-        writer.flush()?;
-    } else {
-        // Append rows only
-        let mut writer = csv::WriterBuilder::new()
-            .terminator(csv::Terminator::CRLF)
-            .from_writer(&mut file);
-        for row in rows {
-            let count_str = row.count.to_string();
-            let elapsed_str = format!("{:.2}", row.elapsed_secs);
-            writer.write_record(&[
-                count_str.as_str(),
-                row.start_wall.as_str(),
-                row.end_wall.as_str(),
-                elapsed_str.as_str(),
-            ])?;
-        }
-        writer.flush()?;
     }
+
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(&mut file);
+
+    if needs_header {
+        writer.write_record(CSV_HEADERS)?;
+    }
+
+    for row in rows {
+        let count_str = row.count.to_string();
+        let elapsed_str = format!("{:.2}", row.elapsed_secs);
+        writer.write_record([
+            count_str.as_str(),
+            row.start_wall.as_str(),
+            row.end_wall.as_str(),
+            elapsed_str.as_str(),
+        ])?;
+    }
+    writer.flush()?;
 
     Ok(())
 }
@@ -160,14 +151,17 @@ pub struct CsvLogger {
     log_path: PathBuf,
     pending_rows: Vec<CsvRow>,
     lock_warned: bool,
+    backup_pending: bool,
 }
 
 impl CsvLogger {
     pub fn new(log_path: PathBuf) -> Self {
+        let backup_pending = backup_log_path(&log_path).exists();
         CsvLogger {
             log_path,
             pending_rows: Vec::new(),
             lock_warned: false,
+            backup_pending,
         }
     }
 
@@ -179,31 +173,122 @@ impl CsvLogger {
         self.pending_rows.len()
     }
 
+    /// Return `true` when rows are queued in memory or a `_backup.csv` file is
+    /// waiting to be merged into the primary CSV once unlocked.
+    pub fn has_pending_work(&self) -> bool {
+        !self.pending_rows.is_empty() || self.backup_pending
+    }
+
+    /// Merge any leftover `_backup.csv` rows into the primary CSV file if
+    /// writable, removing `_backup.csv` once merged. Safe to call repeatedly.
+    pub fn recover_backup(&mut self) -> Option<String> {
+        let bpath = backup_log_path(&self.log_path);
+        if !bpath.exists() {
+            self.backup_pending = false;
+            return None;
+        }
+
+        let backup_rows = match read_data_rows(&bpath) {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.backup_pending = true;
+                return None;
+            }
+        };
+
+        if backup_rows.is_empty() {
+            let _ = std::fs::remove_file(&bpath);
+            self.backup_pending = false;
+            return None;
+        }
+
+        // Deduplicate against rows already present in main CSV (idempotent recovery)
+        let existing_keys: HashSet<(u64, String, String)> = read_data_rows(&self.log_path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.count, r.start_wall, r.end_wall))
+            .collect();
+
+        let rows_to_merge: Vec<CsvRow> = backup_rows
+            .into_iter()
+            .filter(|r| {
+                !existing_keys.contains(&(r.count, r.start_wall.clone(), r.end_wall.clone()))
+            })
+            .collect();
+
+        if rows_to_merge.is_empty() {
+            if std::fs::remove_file(&bpath).is_ok() {
+                self.backup_pending = false;
+            }
+            return None;
+        }
+
+        match write_rows_to_file(&self.log_path, &rows_to_merge) {
+            Ok(()) => {
+                let merged_cnt = rows_to_merge.len();
+                if std::fs::remove_file(&bpath).is_ok() {
+                    self.backup_pending = false;
+                }
+                Some(format!(
+                    "이전 종료 시 백업된 CSV 기록 {}건을 본 파일로 병합 완료",
+                    merged_cnt
+                ))
+            }
+            Err(_) => {
+                self.backup_pending = true;
+                if !self.lock_warned {
+                    self.lock_warned = true;
+                    Some(
+                        "백업 CSV 파일 감지됨 — 본 파일 잠금 해제(엑셀 종료) 시 자동 병합됩니다"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub fn enqueue_and_flush(&mut self, row: CsvRow) -> Option<String> {
         self.pending_rows.push(row);
         self.flush()
     }
 
     pub fn flush(&mut self) -> Option<String> {
-        if self.pending_rows.is_empty() {
-            return None;
+        let mut status_msgs: Vec<String> = Vec::new();
+
+        if self.backup_pending {
+            if let Some(msg) = self.recover_backup() {
+                status_msgs.push(msg);
+            }
+            // If backup merge failed because main file is still locked, skip main write too
+            if self.backup_pending && self.pending_rows.is_empty() {
+                return if status_msgs.is_empty() {
+                    None
+                } else {
+                    Some(status_msgs.join(" / "))
+                };
+            }
         }
 
-        let rows_to_write = std::mem::take(&mut self.pending_rows);
+        if self.pending_rows.is_empty() {
+            return if status_msgs.is_empty() {
+                None
+            } else {
+                Some(status_msgs.join(" / "))
+            };
+        }
+
+        let mut rows_to_write = std::mem::take(&mut self.pending_rows);
 
         match write_rows_to_file(&self.log_path, &rows_to_write) {
             Ok(()) => {
                 let count = rows_to_write.len();
-                self.pending_rows = rows_to_write;
-                self.pending_rows.clear();
+                rows_to_write.clear();
+                self.pending_rows = rows_to_write; // preserve heap capacity
                 if self.lock_warned {
                     self.lock_warned = false;
-                    Some(format!(
-                        "대기 중이던 CSV 기록 {}건 저장 완료",
-                        count
-                    ))
-                } else {
-                    None
+                    status_msgs.push(format!("대기 중이던 CSV 기록 {}건 저장 완료", count));
                 }
             }
             Err(err) => {
@@ -211,14 +296,18 @@ impl CsvLogger {
                 self.pending_rows = rows_to_write;
                 if !self.lock_warned {
                     self.lock_warned = true;
-                    Some(format!(
+                    status_msgs.push(format!(
                         "CSV 파일 잠금으로 임시 대기 중 (엑셀 종료 시 자동 저장됩니다): {}",
                         err
-                    ))
-                } else {
-                    None
+                    ));
                 }
             }
+        }
+
+        if status_msgs.is_empty() {
+            None
+        } else {
+            Some(status_msgs.join(" / "))
         }
     }
 
@@ -226,10 +315,11 @@ impl CsvLogger {
         let _ = self.flush();
         if !self.pending_rows.is_empty() {
             let bpath = backup_log_path(&self.log_path);
-            let rows = std::mem::take(&mut self.pending_rows);
+            let mut rows = std::mem::take(&mut self.pending_rows);
             if write_rows_to_file(&bpath, &rows).is_ok() {
+                rows.clear();
                 self.pending_rows = rows;
-                self.pending_rows.clear();
+                self.backup_pending = true;
             } else {
                 // Restore on failure (ignore errors on close)
                 self.pending_rows = rows;
@@ -382,6 +472,19 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn lock_file_exclusively(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0) // Simulates Excel's exclusive lock on Windows
+            .open(path)
+            .expect("failed to acquire exclusive lock")
+    }
+
     #[test]
     fn flush_or_backup_writes_to_backup_when_main_locked() {
         let path = temp_path("csv_logger_test_4.csv");
@@ -389,14 +492,55 @@ mod tests {
         let _ = fs::remove_file(&bpath);
 
         let mut logger = CsvLogger::new(path.clone());
-        logger.enqueue_and_flush(make_row(1, "x", "y", 1.0));
+        logger.enqueue_and_flush(make_row(100, "t0", "t1", 3.0));
+        assert_eq!(load_last_cut_count(&path), 100);
 
-        // Flush should succeed (file not locked)
-        logger.flush_or_backup();
-        assert_eq!(logger.pending_len(), 0);
+        #[cfg(windows)]
+        {
+            // Lock main CSV exclusively like Excel
+            let lock_guard = lock_file_exclusively(&path);
 
-        // Main file should exist
-        assert!(path.exists());
+            let warn = logger.enqueue_and_flush(make_row(101, "t2", "t3", 3.1));
+            assert!(
+                warn.as_deref().is_some_and(|m| m.contains("잠금")),
+                "expected lock warning, got: {:?}",
+                warn
+            );
+            assert_eq!(logger.pending_len(), 1);
+
+            // Exit while still locked -> must spill row 101 to _backup.csv
+            logger.flush_or_backup();
+            assert_eq!(logger.pending_len(), 0);
+            assert!(bpath.exists(), "backup file must be created when main is locked");
+            assert_eq!(load_last_cut_count(&bpath), 101);
+
+            // Next startup even while locked must see count=101 (never reuse 101!)
+            assert_eq!(load_last_cut_count_with_backup(&path), 101);
+
+            // Once Excel closes (drop lock), recover_backup merges 101 into main CSV and deletes backup
+            drop(lock_guard);
+            let mut next_logger = CsvLogger::new(path.clone());
+            let merge_msg = next_logger.recover_backup();
+            assert!(
+                merge_msg.as_deref().is_some_and(|m| m.contains("병합 완료")),
+                "expected merge message, got: {:?}",
+                merge_msg
+            );
+            assert!(!bpath.exists(), "backup file should be removed after merge");
+            assert_eq!(load_last_cut_count(&path), 101);
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Fallback non-Windows check: make path a directory so open fails
+            let _ = fs::remove_file(&path);
+            fs::create_dir_all(&path).unwrap();
+            let warn = logger.enqueue_and_flush(make_row(101, "t2", "t3", 3.1));
+            assert!(warn.is_some());
+            logger.flush_or_backup();
+            assert!(bpath.exists());
+            let _ = fs::remove_dir_all(&path);
+        }
 
         fs::remove_file(&path).ok();
         fs::remove_file(&bpath).ok();
@@ -405,6 +549,8 @@ mod tests {
     #[test]
     fn flush_returns_none_when_empty() {
         let path = temp_path("csv_logger_test_5.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
         let mut logger = CsvLogger::new(path.clone());
         assert!(logger.flush().is_none());
         fs::remove_file(&path).ok();
@@ -413,18 +559,41 @@ mod tests {
     #[test]
     fn lock_warned_recovery_message() {
         let path = temp_path("csv_logger_test_6.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
         let mut logger = CsvLogger::new(path.clone());
 
         // Write a row successfully
         let msg = logger.enqueue_and_flush(make_row(1, "a", "b", 1.0));
         assert!(msg.is_none(), "first flush should succeed silently");
 
-        // Write another row
-        let msg2 = logger.enqueue_and_flush(make_row(2, "c", "d", 2.0));
-        assert!(msg2.is_none(), "second flush should succeed silently");
+        #[cfg(windows)]
+        {
+            let lock_guard = lock_file_exclusively(&path);
 
-        assert_eq!(logger.pending_len(), 0);
+            // First locked write warns once
+            let warn1 = logger.enqueue_and_flush(make_row(2, "c", "d", 2.0));
+            assert!(warn1.as_deref().is_some_and(|m| m.contains("임시 대기 중")));
+            // Second locked write suppresses duplicate warning
+            let warn2 = logger.enqueue_and_flush(make_row(3, "e", "f", 3.0));
+            assert!(warn2.is_none(), "duplicate lock warning must be suppressed");
+            assert_eq!(logger.pending_len(), 2);
+
+            // Release lock -> flush writes queued rows and emits recovery message
+            drop(lock_guard);
+            let recovered = logger.flush();
+            assert!(
+                recovered
+                    .as_deref()
+                    .is_some_and(|m| m.contains("2건 저장 완료")),
+                "expected recovery message, got: {:?}",
+                recovered
+            );
+            assert_eq!(logger.pending_len(), 0);
+            assert_eq!(load_last_cut_count(&path), 3);
+        }
 
         fs::remove_file(&path).ok();
+        fs::remove_file(&bpath).ok();
     }
 }

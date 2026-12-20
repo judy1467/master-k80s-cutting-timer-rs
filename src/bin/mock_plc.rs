@@ -110,7 +110,7 @@ fn handle_request_frame(frame: &[u8], state: &MockState) -> Option<Vec<u8>> {
         }
     }
 
-    if cmd_char.to_ascii_lowercase() != b'r' || cmd_type != "SS" {
+    if !cmd_char.eq_ignore_ascii_case(&b'r') || cmd_type != "SS" {
         return Some(protocol::build_rss_nak(state.station, "0031", use_bcc, cmd_char as char));
     }
 
@@ -119,7 +119,7 @@ fn handle_request_frame(frame: &[u8], state: &MockState) -> Option<Vec<u8>> {
         Err(_) => return Some(protocol::build_rss_nak(state.station, "0011", use_bcc, cmd_char as char)),
     };
 
-    if block_cnt < 1 || block_cnt > 16 {
+    if !(1..=16).contains(&block_cnt) {
         return Some(protocol::build_rss_nak(state.station, "1232", use_bcc, cmd_char as char));
     }
 
@@ -142,6 +142,10 @@ fn handle_request_frame(frame: &[u8], state: &MockState) -> Option<Vec<u8>> {
         pos += vlen;
     }
 
+    if pos != payload.len() {
+        return Some(protocol::build_rss_nak(state.station, "7132", use_bcc, cmd_char as char));
+    }
+
     let mut values: Vec<u16> = Vec::new();
     for &vname in &var_names {
         match state.read_word(vname) {
@@ -160,11 +164,7 @@ fn extract_frames(buf: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
     let mut frames = Vec::new();
     let mut remaining = buf.to_vec();
 
-    loop {
-        let eot_idx = match remaining.iter().position(|&b| b == protocol::EOT) {
-            Some(i) => i,
-            None => break,
-        };
+    while let Some(eot_idx) = remaining.iter().position(|&b| b == protocol::EOT) {
         let enq_idx = match remaining[..eot_idx].iter().rposition(|&b| b == protocol::ENQ) {
             Some(i) => i,
             None => {
@@ -318,12 +318,11 @@ fn tcp_responder(
     state: Arc<Mutex<MockState>>,
     running: Arc<AtomicBool>,
 ) {
-    while running.load(Ordering::Relaxed) {
-        // Accept with timeout by setting read timeout on listener
-        listener
-            .set_nonblocking(true)
-            .expect("set_nonblocking failed");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking failed");
 
+    while running.load(Ordering::Relaxed) {
         let (mut stream, addr) = loop {
             match listener.accept() {
                 Ok((s, a)) => break (s, a),
@@ -342,6 +341,9 @@ fn tcp_responder(
 
         println!("[모의 PLC] TCP 클라이언트 연결: {}", addr);
         stream.set_nonblocking(false).expect("set_nonblocking failed");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set_read_timeout failed");
         let _ = stream.set_nodelay(true);
 
         let mut buf: Vec<u8> = Vec::new();
@@ -351,11 +353,6 @@ fn tcp_responder(
             if !running.load(Ordering::Relaxed) {
                 break;
             }
-
-            // Set read timeout so we can check running periodically
-            stream
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("set_read_timeout failed");
 
             match stream.read(&mut read_buf) {
                 Ok(0) => {

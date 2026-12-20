@@ -200,6 +200,9 @@ fn worker_loop(
                 let mut last_err: Option<io::Error> = None;
                 let mut connected: Option<TcpStream> = None;
                 for addr in addrs {
+                    if !is_active() {
+                        return;
+                    }
                     match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
                         Ok(s) => {
                             connected = Some(s);
@@ -375,8 +378,15 @@ fn worker_loop(
 
             let mut warn_msg: Option<String> = None;
 
-            if timed_out || (!protocol::has_complete_rss_frame(&buf) && buf.is_empty()) {
-                warn_msg = Some("PLC 응답 시간 초과 (배선/스위치/통신허용 확인)".into());
+            if timed_out {
+                warn_msg = Some(if buf.is_empty() {
+                    "PLC 응답 시간 초과 (배선/스위치/통신허용 확인)".into()
+                } else {
+                    format!(
+                        "불완전 프레임 수신 ({}바이트, 통신속도/노이즈 확인)",
+                        buf.len()
+                    )
+                });
             } else {
                 // Parse response
                 let expected_blocks = protocol::POLL_VARIABLES.len();
@@ -426,6 +436,10 @@ fn worker_loop(
                 interruptible_sleep(&stop_flag, sleep_time);
             }
         }
+
+        // Immediately close the broken TCP socket before waiting RECONNECT_DELAY
+        // so embedded serial-to-Wi-Fi servers (USR-W610) release the client slot at once.
+        drop(stream);
 
         // After inner loop: wait before reconnecting
         if is_active() {
@@ -651,16 +665,89 @@ mod tests {
         let mut saw_warn = false;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && !saw_warn {
-            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
-                if let PollerEvent::Warn { message, .. } = ev {
-                    assert!(message.contains("PLC 응답 시간 초과"));
-                    saw_warn = true;
-                }
+            if let Ok(PollerEvent::Warn { message, .. }) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                assert!(message.contains("PLC 응답 시간 초과"));
+                saw_warn = true;
             }
         }
 
         handle.stop();
         let _ = server.join();
         assert!(saw_warn, "3회 연속 타임아웃 시 경고가 발생해야 합니다");
+    }
+
+    #[test]
+    fn poller_loopback_data_and_partial_frame_warning() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut req_buf = [0u8; 256];
+
+            // 1st poll: reply with valid 4-word ACK
+            let n = sock.read(&mut req_buf).unwrap();
+            assert!(n > 0);
+            let ack = protocol::build_rss_ack(0, &[0x0003, 0x0000, 0x0001, 0x0002], true, 'r');
+            sock.write_all(&ack).unwrap();
+
+            // Next 3 consecutive polls: reply with incomplete garbage bytes to trigger partial-frame Warn
+            for _ in 0..WARN_CONSECUTIVE_FAILURES {
+                if let Ok(n2) = sock.read(&mut req_buf) {
+                    if n2 > 0 {
+                        let _ = sock.write_all(b"GARBAGE");
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+        });
+
+        let active = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = mpsc::channel();
+        let handle = PollerHandle::start(
+            PollConfig {
+                host: "127.0.0.1".into(),
+                port,
+                station: 0,
+                poll_ms: 50,
+            },
+            1,
+            Arc::clone(&active),
+            tx,
+            None,
+        );
+
+        let ev1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(ev1, PollerEvent::Connected { .. }));
+
+        let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        match ev2 {
+            PollerEvent::Data { snapshot, .. } => {
+                assert_eq!(snapshot.p0, 0x0003);
+                assert_eq!(snapshot.p4, 0x0001);
+                assert_eq!(snapshot.d1, 0x0002);
+            }
+            other => panic!("expected Data event, got {:?}", other),
+        }
+
+        let ev3 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        match ev3 {
+            PollerEvent::Warn { message, .. } => {
+                assert!(
+                    message.contains("불완전 프레임 수신"),
+                    "expected partial frame warning, got: {}",
+                    message
+                );
+            }
+            other => panic!("expected Warn event, got {:?}", other),
+        }
+
+        handle.stop();
+        server.join().unwrap();
     }
 }

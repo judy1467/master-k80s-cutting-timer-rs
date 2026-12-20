@@ -61,11 +61,10 @@ impl PlcSnapshot {
     /// selected and the bit position within that word is extracted
     /// (LSB = bit 0).
     pub fn bit(&self, name: &str) -> bool {
-        let upper = name.to_ascii_uppercase();
-        // Determine which word and which bit offset
-        if upper.len() < 3 {
+        if !name.is_ascii() || name.len() != 4 {
             return false;
         }
+        let upper = name.to_ascii_uppercase();
         let prefix = &upper[..3]; // "P00", "P01", "P04"
         let bit_offset: u32 = match u8::from_str_radix(&upper[3..], 16) {
             Ok(v) => v as u32,
@@ -132,72 +131,53 @@ pub fn build_rss_request(station: u8, variables: &[&str]) -> Vec<u8> {
     frame
 }
 
+/// Look up the index (0..48) of a bit name (case-insensitive) in [`ALL_BITS`].
+pub fn bit_index(name: &str) -> Option<usize> {
+    ALL_BITS
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name.trim()))
+}
+
 // ── Frame completeness check ─────────────────────────────────────────
 
-/// Return `true` when the buffer contains at least one complete rSS
-/// response frame (header ACK/NAK … ETX + 2 BCC bytes).
+/// Return `true` when the buffer contains at least one complete,
+/// structurally plausible rSS response frame (header ACK/NAK, >=5 printable
+/// ASCII payload bytes, ETX, and 2 BCC bytes).
+///
+/// Pairing each `ETX` with its nearest preceding `ACK`/`NAK` ignores stale
+/// partial frames or control-byte serial noise ahead of a real response.
 pub fn has_complete_rss_frame(buf: &[u8]) -> bool {
-    for (i, &b) in buf.iter().enumerate() {
-        if b == ACK || b == NAK {
-            // Look for ETX after position i
-            if let Some(etx_idx) = buf[i + 1..].iter().position(|&c| c == ETX) {
-                let etx_abs = i + 1 + etx_idx;
-                if buf.len() >= etx_abs + 3 {
-                    return true;
-                }
+    let mut search_start = 0;
+    while let Some(rel_etx) = buf[search_start..].iter().position(|&c| c == ETX) {
+        let etx_abs = search_start + rel_etx;
+        if let Some(rel_hdr) = buf[search_start..etx_abs]
+            .iter()
+            .rposition(|&b| b == ACK || b == NAK)
+        {
+            let hdr_abs = search_start + rel_hdr;
+            let payload = &buf[hdr_abs + 1..etx_abs];
+            if payload.len() >= 5
+                && payload.iter().all(|b| b.is_ascii_graphic())
+                && buf.len() >= etx_abs + 3
+            {
+                return true;
             }
         }
+        search_start = etx_abs + 1;
     }
     false
 }
 
 // ── Response parser ──────────────────────────────────────────────────
 
-/// Parse an rSS response frame, verifying BCC, station, command echo,
-/// block count, and per-block data.
-///
-/// Returns the list of 16-bit values on success, or a Korean-language
-/// error string on failure (matching the reference Python implementation).
-pub fn parse_rss_response(
+/// Parse a single candidate `(hdr_idx, etx_idx)` rSS response slice.
+fn parse_single_rss_frame(
     raw: &[u8],
+    hdr_idx: usize,
+    etx_idx: usize,
     expected_station: u8,
     expected_blocks: usize,
 ) -> Result<Vec<u16>, String> {
-    if raw.is_empty() {
-        return Err("빈 응답".to_string());
-    }
-
-    // ── Step 1: find valid header (ACK or NAK) and ETX ──────────────
-    let mut hdr_idx: Option<usize> = None;
-    let mut etx_idx: Option<usize> = None;
-
-    for i in 0..raw.len() {
-        if raw[i] == ACK || raw[i] == NAK {
-            // search for ETX after i
-            let mut found_etx = None;
-            for j in (i + 1)..raw.len() {
-                if raw[j] == ETX {
-                    found_etx = Some(j);
-                    break;
-                }
-            }
-            if let Some(e) = found_etx {
-                hdr_idx = Some(i);
-                etx_idx = Some(e);
-                break;
-            }
-        }
-    }
-
-    let hdr_idx = match hdr_idx {
-        Some(v) => v,
-        None => {
-            let preview: Vec<u8> = raw.iter().take(16).copied().collect();
-            return Err(format!("유효 프레임 없음: {:?}", preview));
-        }
-    };
-    let etx_idx = etx_idx.unwrap();
-
     // ── Step 2: BCC bytes must be present ───────────────────────────
     if raw.len() < etx_idx + 3 {
         return Err("BCC 바이트 누락".to_string());
@@ -207,17 +187,9 @@ pub fn parse_rss_response(
     let frame_wo_bcc = &raw[hdr_idx..=etx_idx];
     let recv_bcc_hi = raw[etx_idx + 1];
     let recv_bcc_lo = raw[etx_idx + 2];
-    let recv_bcc_str = format!(
-        "{}{}",
-        (recv_bcc_hi as char),
-        (recv_bcc_lo as char),
-    );
+    let recv_bcc_str = format!("{}{}", recv_bcc_hi as char, recv_bcc_lo as char);
     let expected_bcc = calc_bcc(frame_wo_bcc);
-    let expected_bcc_str = format!(
-        "{}{}",
-        (expected_bcc[0] as char),
-        (expected_bcc[1] as char),
-    );
+    let expected_bcc_str = format!("{}{}", expected_bcc[0] as char, expected_bcc[1] as char);
     if recv_bcc_hi != expected_bcc[0] || recv_bcc_lo != expected_bcc[1] {
         return Err(format!(
             "BCC 체크섬 불일치 (수신: {}, 기대: {})",
@@ -228,8 +200,11 @@ pub fn parse_rss_response(
     // ── Step 4: decode payload (between header and ETX) ─────────────
     let header = raw[hdr_idx];
     let payload_bytes = &raw[hdr_idx + 1..etx_idx];
+    if !payload_bytes.iter().all(|b| b.is_ascii_graphic()) {
+        return Err("ASCII 디코딩 실패".to_string());
+    }
     let payload = match std::str::from_utf8(payload_bytes) {
-        Ok(s) => s.to_string(),
+        Ok(s) => s,
         Err(_) => return Err("ASCII 디코딩 실패".to_string()),
     };
 
@@ -259,10 +234,7 @@ pub fn parse_rss_response(
 
     // ── Step 8: command echo "rSS" ──────────────────────────────────
     if &payload[2..5] != "rSS" {
-        return Err(format!(
-            "명령어 에코 불일치: {}",
-            &payload[2..5]
-        ));
+        return Err(format!("명령어 에코 불일치: {}", &payload[2..5]));
     }
 
     // ── Step 9: NAK handling ────────────────────────────────────────
@@ -283,12 +255,7 @@ pub fn parse_rss_response(
     // ── Step 11: parse block count ──────────────────────────────────
     let block_cnt = match u8::from_str_radix(&payload[5..7], 16) {
         Ok(v) => v as usize,
-        Err(_) => {
-            return Err(format!(
-                "블록수 파싱 실패: {}",
-                &payload[5..7]
-            ))
-        }
+        Err(_) => return Err(format!("블록수 파싱 실패: {}", &payload[5..7])),
     };
 
     // ── Step 12: block count match ──────────────────────────────────
@@ -309,28 +276,24 @@ pub fn parse_rss_response(
         }
         let byte_cnt = match u8::from_str_radix(&payload[pos..pos + 2], 16) {
             Ok(v) => v as usize,
-            Err(_) => {
-                return Err(format!(
-                    "데이터 16진수 변환 실패: {}",
-                    &payload[7..]
-                ))
-            }
+            Err(_) => return Err(format!("데이터 16진수 변환 실패: {}", &payload[7..])),
         };
         pos += 2;
         let hex_len = byte_cnt * 2;
         if byte_cnt == 0 || pos + hex_len > payload.len() {
             return Err("데이터 본문 길이 오류".to_string());
         }
+        if byte_cnt != 2 {
+            return Err(format!(
+                "워드 바이트 크기 불일치 (기대: 2, 수신: {})",
+                byte_cnt
+            ));
+        }
         let val_hex = &payload[pos..pos + hex_len];
         pos += hex_len;
         let val = match u16::from_str_radix(val_hex, 16) {
             Ok(v) => v,
-            Err(_) => {
-                return Err(format!(
-                    "데이터 16진수 변환 실패: {}",
-                    &payload[7..]
-                ))
-            }
+            Err(_) => return Err(format!("데이터 16진수 변환 실패: {}", &payload[7..])),
         };
         values.push(val);
     }
@@ -341,6 +304,46 @@ pub fn parse_rss_response(
     }
 
     Ok(values)
+}
+
+/// Parse an rSS response frame, verifying BCC, station, command echo,
+/// block count, and per-block data.
+///
+/// Each `ETX` in `raw` is paired with its nearest preceding `ACK`/`NAK`
+/// so that leading serial noise (even noise containing spurious `0x06`,
+/// `0x15`, or `0x03` bytes) or truncated fragments do not poison a
+/// subsequent valid frame in the same buffer.
+pub fn parse_rss_response(
+    raw: &[u8],
+    expected_station: u8,
+    expected_blocks: usize,
+) -> Result<Vec<u16>, String> {
+    if raw.is_empty() {
+        return Err("빈 응답".to_string());
+    }
+
+    let mut search_start = 0;
+    let mut last_err: Option<String> = None;
+
+    while let Some(rel_etx) = raw[search_start..].iter().position(|&b| b == ETX) {
+        let etx_idx = search_start + rel_etx;
+        if let Some(rel_hdr) = raw[search_start..etx_idx]
+            .iter()
+            .rposition(|&b| b == ACK || b == NAK)
+        {
+            let hdr_idx = search_start + rel_hdr;
+            match parse_single_rss_frame(raw, hdr_idx, etx_idx, expected_station, expected_blocks) {
+                Ok(values) => return Ok(values),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        search_start = etx_idx + 1;
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        let preview: Vec<u8> = raw.iter().take(16).copied().collect();
+        format!("유효 프레임 없음: {:?}", preview)
+    }))
 }
 
 // ── ACK / NAK builders (for mock PLC) ────────────────────────────────
@@ -813,5 +816,50 @@ mod tests {
         let result = parse_rss_response(&frame, station, 1);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("잔여 데이터"));
+    }
+
+    #[test]
+    fn test_noise_containing_ack_nak_etx_before_valid_frame() {
+        let station = 0u8;
+        let values = [0x0401u16, 0x0000, 0x0001, 0x0002];
+        let valid_frame = build_rss_ack(station, &values, true, 'r');
+
+        // Case 1: Stale partial ACK fragment followed by a valid ACK frame
+        let mut stale_prefix = vec![ACK, b'0', b'0', b'r', b'S'];
+        stale_prefix.extend_from_slice(&valid_frame);
+        assert!(has_complete_rss_frame(&stale_prefix));
+        assert_eq!(
+            parse_rss_response(&stale_prefix, station, values.len()).unwrap(),
+            values.to_vec()
+        );
+
+        // Case 2: Binary noise containing spurious NAK/ACK + ETX + garbage before valid frame
+        let spurious = vec![NAK, 0xFF, ETX, 0x11, 0x22];
+        assert!(
+            !has_complete_rss_frame(&spurious),
+            "spurious control-byte noise must not trigger premature frame completion"
+        );
+        let mut noisy = spurious;
+        noisy.extend_from_slice(&valid_frame);
+        assert!(has_complete_rss_frame(&noisy));
+        assert_eq!(
+            parse_rss_response(&noisy, station, values.len()).unwrap(),
+            values.to_vec()
+        );
+    }
+
+    #[test]
+    fn test_bit_invalid_length_or_non_ascii_does_not_panic() {
+        let snap = PlcSnapshot {
+            p0: 0xFFFF,
+            p1: 0xFFFF,
+            p4: 0xFFFF,
+            d1: 0,
+        };
+        assert!(!snap.bit("P0010")); // 5 chars (would shift by 16 if unchecked)
+        assert!(!snap.bit("P00"));
+        assert!(!snap.bit("가나다라"));
+        assert_eq!(bit_index("p040"), Some(32));
+        assert_eq!(bit_index("P999"), None);
     }
 }

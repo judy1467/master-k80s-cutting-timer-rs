@@ -20,10 +20,33 @@ impl TriggerEdge {
         }
     }
 
+    pub fn as_config_str(&self) -> &'static str {
+        match self {
+            TriggerEdge::OnRising => "rising",
+            TriggerEdge::OnFalling => "falling",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rising" | "on" => Some(TriggerEdge::OnRising),
+            "falling" | "off" => Some(TriggerEdge::OnFalling),
+            _ => None,
+        }
+    }
+
     pub fn matches(&self, prev: bool, curr: bool) -> bool {
         match self {
             TriggerEdge::OnRising => !prev && curr,
             TriggerEdge::OnFalling => prev && !curr,
+        }
+    }
+
+    /// Return `true` if `curr` is already in the post-trigger level for this edge.
+    pub fn is_at_target_level(&self, curr: bool) -> bool {
+        match self {
+            TriggerEdge::OnRising => curr,
+            TriggerEdge::OnFalling => !curr,
         }
     }
 }
@@ -65,7 +88,7 @@ pub struct CutRecord {
 // TriggerConfig
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerConfig {
     pub auto_enabled: bool,
     pub start_bit_idx: usize,
@@ -100,6 +123,7 @@ pub enum TriggerOutcome {
     None,
     Started(String),
     Stopped(CutRecord, String),
+    Aborted(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +138,7 @@ pub struct CuttingTimerEngine {
     cut_count: u64,
     history: VecDeque<CutRecord>,
     prev_bits: Option<[bool; 48]>,
+    started_by_auto: bool,
 }
 
 impl CuttingTimerEngine {
@@ -126,6 +151,7 @@ impl CuttingTimerEngine {
             cut_count: initial_cut_count,
             history: VecDeque::new(),
             prev_bits: None,
+            started_by_auto: false,
         }
     }
 
@@ -135,8 +161,28 @@ impl CuttingTimerEngine {
         self.prev_bits = None;
     }
 
+    /// Cancel an in-flight automatic measurement when PLC monitoring drops or
+    /// stops mid-cut so a missed end edge cannot stall the timer or merge two
+    /// cycles into one bogus CSV record. Manual stopwatch runs are preserved.
+    pub fn abort_auto_if_running(&mut self, reason: &str) -> Option<String> {
+        self.prev_bits = None;
+        if self.phase == TimerPhase::Running && self.started_by_auto {
+            self.phase = TimerPhase::Idle;
+            self.start_instant = None;
+            self.last_elapsed_secs = 0.0;
+            self.started_by_auto = false;
+            Some(format!("⚠ {} — 진행 중이던 자동 측정 취소됨", reason))
+        } else {
+            None
+        }
+    }
+
     pub fn phase(&self) -> TimerPhase {
         self.phase
+    }
+
+    pub fn cut_count(&self) -> u64 {
+        self.cut_count
     }
 
     pub fn is_running(&self) -> bool {
@@ -157,15 +203,20 @@ impl CuttingTimerEngine {
         &self.history
     }
 
-    /// Start the timer manually.  Returns `None` when already running.
-    pub fn start_manual(&mut self) -> Option<String> {
+    fn start_internal(&mut self, is_auto: bool) -> Option<String> {
         if self.phase == TimerPhase::Running {
             return None;
         }
         self.start_instant = Some(Instant::now());
         self.start_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.phase = TimerPhase::Running;
+        self.started_by_auto = is_auto;
         Some("▶ 타이머 시작".into())
+    }
+
+    /// Start the timer manually.  Returns `None` when already running.
+    pub fn start_manual(&mut self) -> Option<String> {
+        self.start_internal(false)
     }
 
     /// Stop the timer manually.  Returns `None` when not running.
@@ -182,6 +233,7 @@ impl CuttingTimerEngine {
         self.cut_count += 1;
         self.last_elapsed_secs = elapsed;
         self.phase = TimerPhase::Completed;
+        self.started_by_auto = false;
 
         let record = CutRecord {
             count: self.cut_count,
@@ -203,6 +255,7 @@ impl CuttingTimerEngine {
         self.phase = TimerPhase::Idle;
         self.start_instant = None;
         self.last_elapsed_secs = 0.0;
+        self.started_by_auto = false;
     }
 
     /// Feed the latest 48-bit snapshot and evaluate auto-trigger edges.
@@ -211,30 +264,36 @@ impl CuttingTimerEngine {
         curr_bits: [bool; 48],
         cfg: &TriggerConfig,
     ) -> TriggerOutcome {
+        let start_idx = cfg.start_bit_idx.min(47);
+        let end_idx = cfg.end_bit_idx.min(47);
         let mut outcome = TriggerOutcome::None;
 
         if cfg.auto_enabled {
             if let Some(prev) = self.prev_bits {
                 if self.phase != TimerPhase::Running {
                     // Check start edge
-                    if cfg.start_edge.matches(
-                        prev[cfg.start_bit_idx],
-                        curr_bits[cfg.start_bit_idx],
-                    ) {
-                        if let Some(msg) = self.start_manual() {
+                    if cfg.start_edge.matches(prev[start_idx], curr_bits[start_idx]) {
+                        if let Some(msg) = self.start_internal(true) {
                             outcome = TriggerOutcome::Started(msg);
                         }
                     }
                 } else {
                     // Check end edge
-                    if cfg.end_edge.matches(
-                        prev[cfg.end_bit_idx],
-                        curr_bits[cfg.end_bit_idx],
-                    ) {
+                    if cfg.end_edge.matches(prev[end_idx], curr_bits[end_idx]) {
                         if let Some((record, msg)) = self.stop_manual() {
                             outcome = TriggerOutcome::Stopped(record, msg);
                         }
                     }
+                }
+            } else if self.phase == TimerPhase::Running
+                && self.started_by_auto
+                && cfg.end_edge.is_at_target_level(curr_bits[end_idx])
+            {
+                // Reconnected after a gap while an auto-cut was running, and the
+                // end contact is already in its finished state: cancel rather than
+                // letting the timer stall into the next cycle.
+                if let Some(msg) = self.abort_auto_if_running("재연결 시 이미 종료 접점 복귀 상태") {
+                    outcome = TriggerOutcome::Aborted(msg);
                 }
             }
         }
@@ -457,5 +516,49 @@ mod tests {
     fn stop_when_idle_returns_none() {
         let mut engine = CuttingTimerEngine::new(0);
         assert!(engine.stop_manual().is_none());
+    }
+
+    #[test]
+    fn disconnect_during_auto_cut_aborts_without_corrupting_count() {
+        let mut engine = CuttingTimerEngine::new(10);
+        let cfg = TriggerConfig::default();
+
+        // Start an automatic cut on rising edge of bit 32
+        engine.process_bits(bits_with(32, false), &cfg);
+        assert!(matches!(
+            engine.process_bits(bits_with(32, true), &cfg),
+            TriggerOutcome::Started(_)
+        ));
+        assert_eq!(engine.phase(), TimerPhase::Running);
+
+        // Connection drops mid-cut
+        let abort_msg = engine.abort_auto_if_running("통신 끊김");
+        assert!(abort_msg.is_some());
+        assert_eq!(engine.phase(), TimerPhase::Idle);
+        assert_eq!(engine.cut_count(), 10);
+        assert!(engine.history().is_empty());
+
+        // Manual run should NOT be aborted by abort_auto_if_running
+        engine.start_manual();
+        assert!(engine.abort_auto_if_running("통신 끊김").is_none());
+        assert_eq!(engine.phase(), TimerPhase::Running);
+    }
+
+    #[test]
+    fn clear_prev_bits_mid_auto_cut_aborts_if_end_already_reached() {
+        let mut engine = CuttingTimerEngine::new(0);
+        let cfg = TriggerConfig::default();
+
+        engine.process_bits(bits_with(32, false), &cfg);
+        engine.process_bits(bits_with(32, true), &cfg);
+        assert_eq!(engine.phase(), TimerPhase::Running);
+
+        // Simulate reconnect where only clear_prev_bits() was called,
+        // and machine already returned bit 32 to OFF while offline.
+        engine.clear_prev_bits();
+        let outcome = engine.process_bits(bits_with(32, false), &cfg);
+        assert!(matches!(outcome, TriggerOutcome::Aborted(_)));
+        assert_eq!(engine.phase(), TimerPhase::Idle);
+        assert!(engine.history().is_empty());
     }
 }

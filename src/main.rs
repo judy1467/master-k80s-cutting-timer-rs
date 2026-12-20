@@ -1,5 +1,8 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // main.rs — MASTER-K80S 절단 시간 측정기 (USR-W610)
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -8,12 +11,15 @@ use chrono::Local;
 use clap::Parser;
 use eframe::egui;
 
+use cutting_timer::config::{self, AppConfig};
 use cutting_timer::csv_logger::{self, CsvLogger, CsvRow};
 use cutting_timer::poller::{self, PollerEvent, PollerHandle};
 use cutting_timer::protocol::{self, PlcSnapshot};
 use cutting_timer::timer::{
     CuttingTimerEngine, TriggerConfig, TriggerEdge, TriggerOutcome,
 };
+
+const MAX_COMM_LOG_LINES: usize = 300;
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -22,11 +28,18 @@ use cutting_timer::timer::{
 struct Cli {
     #[arg(long)]
     log_file: Option<String>,
+
+    #[arg(long)]
+    config_file: Option<String>,
 }
 
 // ── App state ─────────────────────────────────────────────────────────────────
 
 struct App {
+    // config persistence
+    config_path: PathBuf,
+    saved_config: AppConfig,
+
     // connection
     host: String,
     port_str: String,
@@ -50,17 +63,12 @@ struct App {
 
     // trigger config
     trigger_cfg: TriggerConfig,
-    start_bit_name: String,
-    end_bit_name: String,
 
-    // timer
+    // timer (single source of truth for measurement state & recent history)
     engine: CuttingTimerEngine,
 
-    // history
-    history: Vec<CsvRow>,
-
     // comm log
-    comm_log: Vec<String>,
+    comm_log: VecDeque<String>,
 
     // csv
     csv_logger: CsvLogger,
@@ -71,13 +79,18 @@ struct App {
 }
 
 impl App {
-    fn new(log_path: std::path::PathBuf) -> Self {
-        let initial_count = csv_logger::load_last_cut_count(&log_path);
-        Self {
-            host: protocol::DEFAULT_HOST.to_string(),
-            port_str: protocol::DEFAULT_PORT.to_string(),
-            station_str: protocol::DEFAULT_STATION.to_string(),
-            poll_ms_str: protocol::DEFAULT_POLL_MS.to_string(),
+    fn new(log_path: PathBuf, config_path: PathBuf) -> Self {
+        let saved_config = AppConfig::load(&config_path);
+        let mut csv_logger = CsvLogger::new(log_path.clone());
+        let backup_notice = csv_logger.recover_backup();
+        let initial_count = csv_logger::load_last_cut_count_with_backup(&log_path);
+
+        let mut app = Self {
+            config_path,
+            host: saved_config.host.clone(),
+            port_str: saved_config.port.to_string(),
+            station_str: saved_config.station.to_string(),
+            poll_ms_str: saved_config.poll_ms.to_string(),
             monitoring: false,
             active_session: Arc::new(AtomicU64::new(0)),
             session_id: 0,
@@ -89,24 +102,46 @@ impl App {
             last_warn_msg: String::new(),
             snapshot: None,
             d1_value: None,
-            trigger_cfg: TriggerConfig::default(),
-            start_bit_name: "P040".to_string(),
-            end_bit_name: "P040".to_string(),
+            trigger_cfg: saved_config.trigger.clone(),
+            saved_config,
             engine: CuttingTimerEngine::new(initial_count),
-            history: Vec::new(),
-            comm_log: Vec::new(),
-            csv_logger: CsvLogger::new(log_path),
+            comm_log: VecDeque::with_capacity(MAX_COMM_LOG_LINES),
+            csv_logger,
             last_csv_flush: Instant::now(),
             error_msg: None,
+        };
+
+        if let Some(msg) = backup_notice {
+            app.push_log(&msg);
         }
+
+        app
     }
 
     fn push_log(&mut self, msg: &str) {
         let now = Local::now();
         let line = format!("[{}] {}", now.format("%H:%M:%S"), msg);
-        self.comm_log.push(line);
-        if self.comm_log.len() > 300 {
-            self.comm_log.remove(0);
+        if self.comm_log.len() >= MAX_COMM_LOG_LINES {
+            self.comm_log.pop_front();
+        }
+        self.comm_log.push_back(line);
+    }
+
+    fn persist_config(&mut self) {
+        self.saved_config.trigger = self.trigger_cfg.clone();
+        if let Ok(poll_cfg) = poller::validate_inputs(
+            &self.host,
+            &self.port_str,
+            &self.station_str,
+            &self.poll_ms_str,
+        ) {
+            self.saved_config.host = poll_cfg.host;
+            self.saved_config.port = poll_cfg.port;
+            self.saved_config.station = poll_cfg.station;
+            self.saved_config.poll_ms = poll_cfg.poll_ms;
+        }
+        if let Err(err) = self.saved_config.save(&self.config_path) {
+            self.push_log(&format!("설정 저장 실패: {}", err));
         }
     }
 
@@ -123,6 +158,12 @@ impl App {
                 return;
             }
         };
+
+        self.host = cfg.host.clone();
+        self.port_str = cfg.port.to_string();
+        self.station_str = cfg.station.to_string();
+        self.poll_ms_str = cfg.poll_ms.to_string();
+        self.persist_config();
 
         if let Some(h) = self.poller_handle.take() {
             h.stop();
@@ -159,7 +200,11 @@ impl App {
             h.stop();
         }
         self.rx = None;
-        self.engine.clear_prev_bits();
+        if let Some(abort_msg) = self.engine.abort_auto_if_running("모니터링 중지") {
+            self.push_log(&abort_msg);
+        } else {
+            self.engine.clear_prev_bits();
+        }
         self.monitoring = false;
         self.status_text = "연결 안 됨".to_string();
         self.status_color = egui::Color32::from_rgb(0xCC, 0x00, 0x00);
@@ -174,10 +219,6 @@ impl App {
             end_wall: rec.end_wall,
             elapsed_secs: rec.elapsed_secs,
         };
-        self.history.insert(0, row.clone());
-        if self.history.len() > 500 {
-            self.history.pop();
-        }
         if let Some(csv_msg) = self.csv_logger.enqueue_and_flush(row) {
             self.push_log(&csv_msg);
         }
@@ -225,6 +266,9 @@ impl App {
                         TriggerOutcome::Stopped(rec, msg) => {
                             self.record_cut(rec, &msg);
                         }
+                        TriggerOutcome::Aborted(msg) => {
+                            self.push_log(&msg);
+                        }
                         TriggerOutcome::None => {}
                     }
                 }
@@ -241,7 +285,11 @@ impl App {
                     self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
                 }
                 PollerEvent::Reconnecting { message, .. } => {
-                    self.engine.clear_prev_bits();
+                    if let Some(abort_msg) = self.engine.abort_auto_if_running("통신 끊김") {
+                        self.push_log(&abort_msg);
+                    } else {
+                        self.engine.clear_prev_bits();
+                    }
                     self.status_text = "재연결 대기...".to_string();
                     self.status_color = egui::Color32::from_rgb(0xE6, 0x7E, 0x22);
                     if message != self.last_warn_msg {
@@ -291,9 +339,11 @@ impl eframe::App for App {
         // Periodic CSV flush
         self.flush_csv();
 
-        // Request repaint while running
+        // Request repaint while running or while CSV/backup work is pending
         if self.engine.is_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.csv_logger.has_pending_work() {
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
 
         // ── Error dialog ────────────────────────────────────────────────
@@ -319,26 +369,28 @@ impl eframe::App for App {
             // ── Section 1: USR-W610 / PLC 통신 설정 ─────────────────────
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("IP:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.host)
-                            .desired_width(120.0),
-                    );
-                    ui.label("Port:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.port_str)
-                            .desired_width(60.0),
-                    );
-                    ui.label("국번(0~31):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.station_str)
-                            .desired_width(40.0),
-                    );
-                    ui.label("주기(ms):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.poll_ms_str)
-                            .desired_width(50.0),
-                    );
+                    ui.add_enabled_ui(!self.monitoring, |ui| {
+                        ui.label("IP:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.host)
+                                .desired_width(120.0),
+                        );
+                        ui.label("Port:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.port_str)
+                                .desired_width(60.0),
+                        );
+                        ui.label("국번(0~31):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.station_str)
+                                .desired_width(40.0),
+                        );
+                        ui.label("주기(ms):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.poll_ms_str)
+                                .desired_width(50.0),
+                        );
+                    });
 
                     let btn_label = if self.monitoring { "중지" } else { "모니터링 시작" };
                     if ui.button(btn_label).clicked() {
@@ -366,7 +418,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label("입력 (P000~P00F):");
                     for i in 0..16u32 {
-                        let on = snap.map_or(false, |s| (s.p0 >> i) & 1 == 1);
+                        let on = snap.is_some_and(|s| (s.p0 >> i) & 1 == 1);
                         let label = format!("{:02X}", i);
                         let bg = if on {
                             egui::Color32::from_rgb(0x2E, 0xCC, 0x71)
@@ -391,7 +443,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label("입력 (P010~P01F):");
                     for i in 0..16u32 {
-                        let on = snap.map_or(false, |s| (s.p1 >> i) & 1 == 1);
+                        let on = snap.is_some_and(|s| (s.p1 >> i) & 1 == 1);
                         let label = format!("{:02X}", 0x10 + i);
                         let bg = if on {
                             egui::Color32::from_rgb(0x2E, 0xCC, 0x71)
@@ -416,7 +468,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label("출력 (P040~P04F):");
                     for i in 0..16u32 {
-                        let on = snap.map_or(false, |s| (s.p4 >> i) & 1 == 1);
+                        let on = snap.is_some_and(|s| (s.p4 >> i) & 1 == 1);
                         let label = format!("{:02X}", 0x40 + i);
                         let bg = if on {
                             egui::Color32::from_rgb(0xFF, 0x8C, 0x00)
@@ -448,33 +500,24 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 3: 타이머 시작 / 종료 신호 설정 ───────────────────
+            let prev_trigger = self.trigger_cfg.clone();
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label("타이머 시작 / 종료 신호 설정 (확인한 접점을 선택하세요)");
                 ui.add_space(4.0);
 
-                let all_bits: Vec<String> =
-                    protocol::ALL_BITS.iter().map(|s| s.to_string()).collect();
-                let bit_names: Vec<&str> = all_bits.iter().map(|s| s.as_str()).collect();
-
                 // Start signal
                 ui.horizontal(|ui| {
                     ui.label("절단 시작 신호:");
-                    let start_idx = all_bits
-                        .iter()
-                        .position(|b| *b == self.start_bit_name)
-                        .unwrap_or(0);
+                    let start_idx = self.trigger_cfg.start_bit_idx.min(protocol::ALL_BITS.len() - 1);
                     let mut sel = start_idx;
                     egui::ComboBox::from_id_salt("start_bit")
-                        .selected_text(&self.start_bit_name)
+                        .selected_text(protocol::ALL_BITS[start_idx])
                         .show_ui(ui, |ui| {
-                            for (i, name) in bit_names.iter().enumerate() {
+                            for (i, name) in protocol::ALL_BITS.iter().enumerate() {
                                 ui.selectable_value(&mut sel, i, *name);
                             }
                         });
-                    if sel != start_idx {
-                        self.start_bit_name = all_bits[sel].clone();
-                        self.trigger_cfg.start_bit_idx = sel;
-                    }
+                    self.trigger_cfg.start_bit_idx = sel;
 
                     ui.label("  Edge:");
                     let mut start_edge = self.trigger_cfg.start_edge;
@@ -498,22 +541,16 @@ impl eframe::App for App {
                 // End signal
                 ui.horizontal(|ui| {
                     ui.label("절단 종료 신호:");
-                    let end_idx = all_bits
-                        .iter()
-                        .position(|b| *b == self.end_bit_name)
-                        .unwrap_or(0);
+                    let end_idx = self.trigger_cfg.end_bit_idx.min(protocol::ALL_BITS.len() - 1);
                     let mut sel2 = end_idx;
                     egui::ComboBox::from_id_salt("end_bit")
-                        .selected_text(&self.end_bit_name)
+                        .selected_text(protocol::ALL_BITS[end_idx])
                         .show_ui(ui, |ui| {
-                            for (i, name) in bit_names.iter().enumerate() {
+                            for (i, name) in protocol::ALL_BITS.iter().enumerate() {
                                 ui.selectable_value(&mut sel2, i, *name);
                             }
                         });
-                    if sel2 != end_idx {
-                        self.end_bit_name = all_bits[sel2].clone();
-                        self.trigger_cfg.end_bit_idx = sel2;
-                    }
+                    self.trigger_cfg.end_bit_idx = sel2;
 
                     ui.label("  Edge:");
                     let mut end_edge = self.trigger_cfg.end_edge;
@@ -539,6 +576,9 @@ impl eframe::App for App {
                     "자동 측정 활성화",
                 );
             });
+            if self.trigger_cfg != prev_trigger {
+                self.persist_config();
+            }
 
             ui.add_space(6.0);
 
@@ -546,18 +586,18 @@ impl eframe::App for App {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let phase = self.engine.phase();
-                    let (phase_text, phase_color) = match phase {
+                    let phase_color = match phase {
                         cutting_timer::timer::TimerPhase::Idle => {
-                            ("대기 중", egui::Color32::from_rgb(0x55, 0x55, 0x55))
+                            egui::Color32::from_rgb(0x55, 0x55, 0x55)
                         }
                         cutting_timer::timer::TimerPhase::Running => {
-                            ("절단 진행 중...", egui::Color32::from_rgb(0x0A, 0x7D, 0x2C))
+                            egui::Color32::from_rgb(0x0A, 0x7D, 0x2C)
                         }
                         cutting_timer::timer::TimerPhase::Completed => {
-                            ("절단 완료", egui::Color32::from_rgb(0x1F, 0x4E, 0x79))
+                            egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
                         }
                     };
-                    ui.colored_label(phase_color, phase_text);
+                    ui.colored_label(phase_color, phase.label());
 
                     let elapsed = self.engine.display_elapsed_secs();
                     ui.label(
@@ -587,55 +627,49 @@ impl eframe::App for App {
 
             // ── Section 5: 절단 시간 기록 ──────────────────────────────────
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label("절단 시간 기록 (cutting_log.csv 자동 저장)");
+                ui.label(format!(
+                    "절단 시간 기록 — 누적 {}회 (cutting_log.csv 자동 저장)",
+                    self.engine.cut_count()
+                ));
                 ui.add_space(4.0);
 
-                let table_height = 180.0;
+                // Fixed table header (outside ScrollArea::show_rows so virtual row offsets stay exact)
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [80.0, 22.0],
+                        egui::Label::new(egui::RichText::new("회차").strong()),
+                    );
+                    ui.add_sized(
+                        [160.0, 22.0],
+                        egui::Label::new(egui::RichText::new("시작 시각").strong()),
+                    );
+                    ui.add_sized(
+                        [160.0, 22.0],
+                        egui::Label::new(egui::RichText::new("종료 시각").strong()),
+                    );
+                    ui.add_sized(
+                        [100.0, 22.0],
+                        egui::Label::new(egui::RichText::new("절단 시간").strong()),
+                    );
+                });
+                ui.separator();
+
+                let history = self.engine.history();
+                let table_height = 152.0;
                 egui::ScrollArea::vertical()
                     .id_salt("history_scroll")
                     .max_height(table_height)
                     .show_rows(
                         ui,
                         24.0,
-                        self.history.len(),
+                        history.len(),
                         |ui, row_range| {
-                            // Header
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [80.0, 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("회차").strong(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [160.0, 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("시작 시각").strong(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [160.0, 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("종료 시각").strong(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [100.0, 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("절단 시간").strong(),
-                                    ),
-                                );
-                            });
-                            ui.separator();
-
                             for idx in row_range {
-                                let row = &self.history[idx];
+                                let row = &history[idx];
                                 ui.horizontal(|ui| {
                                     ui.add_sized(
                                         [80.0, 22.0],
-                                        egui::Label::new(
-                                            format!("{}", row.count),
-                                        ),
+                                        egui::Label::new(format!("{}", row.count)),
                                     );
                                     ui.add_sized(
                                         [160.0, 22.0],
@@ -665,7 +699,13 @@ impl eframe::App for App {
                 ui.label("통신 로그");
                 ui.add_space(4.0);
 
-                let log_text = self.comm_log.join("\n");
+                let mut log_text = String::new();
+                for (i, line) in self.comm_log.iter().enumerate() {
+                    if i > 0 {
+                        log_text.push('\n');
+                    }
+                    log_text.push_str(line);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("comm_log_scroll")
                     .max_height(120.0)
@@ -685,6 +725,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_config();
         self.session_id += 1;
         self.active_session.store(self.session_id, Ordering::Relaxed);
         if let Some(h) = self.poller_handle.take() {
@@ -745,11 +786,16 @@ fn main() -> eframe::Result<()> {
     let cli = Cli::parse();
 
     let log_path = match &cli.log_file {
-        Some(p) => std::path::PathBuf::from(p),
+        Some(p) => PathBuf::from(p),
         None => csv_logger::default_log_path(),
     };
 
-    let app = App::new(log_path);
+    let config_path = match &cli.config_file {
+        Some(p) => PathBuf::from(p),
+        None => config::default_config_path(),
+    };
+
+    let app = App::new(log_path, config_path);
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("MASTER-K80S 절단 시간 측정기 (USR-W610)")
