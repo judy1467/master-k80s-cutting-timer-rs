@@ -95,6 +95,10 @@ pub struct TriggerConfig {
     pub start_edge: TriggerEdge,
     pub end_bit_idx: usize,
     pub end_edge: TriggerEdge,
+    /// Optional contact index in `protocol::ALL_BITS` indicating blade wear.
+    pub disc_bit_idx: Option<usize>,
+    /// `true` when the contact is active-high (ON = replace disc).
+    pub disc_active_on: bool,
 }
 
 impl Default for TriggerConfig {
@@ -105,7 +109,30 @@ impl Default for TriggerConfig {
             start_edge: TriggerEdge::OnRising,
             end_bit_idx: 32,
             end_edge: TriggerEdge::OnFalling,
+            disc_bit_idx: None,
+            disc_active_on: true,
         }
+    }
+}
+
+impl TriggerConfig {
+    pub fn is_disc_replace(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
+        let Some(idx) = self
+            .disc_bit_idx
+            .filter(|&i| i < crate::protocol::ALL_BITS.len())
+        else {
+            return false;
+        };
+        let Some(snap) = snapshot else {
+            return false;
+        };
+        let bit_on = snap.to_bit_map()[idx];
+        bit_on == self.disc_active_on
+    }
+
+    pub fn disc_bit_name(&self) -> Option<&'static str> {
+        self.disc_bit_idx
+            .and_then(|i| crate::protocol::ALL_BITS.get(i).copied())
     }
 }
 
@@ -114,6 +141,12 @@ impl Default for TriggerConfig {
 // ---------------------------------------------------------------------------
 
 pub const MAX_HISTORY_ROWS: usize = 500;
+/// Cuts shorter than this threshold (seconds) are highlighted in red.
+pub const SHORT_CUT_THRESHOLD_SECS: f64 = 60.0;
+
+pub fn is_short_cut(elapsed_secs: f64) -> bool {
+    elapsed_secs < SHORT_CUT_THRESHOLD_SECS
+}
 
 // ---------------------------------------------------------------------------
 // TriggerOutcome
@@ -568,5 +601,45 @@ mod tests {
         assert!(matches!(outcome, TriggerOutcome::Aborted(_)));
         assert_eq!(engine.phase(), TimerPhase::Idle);
         assert!(engine.history().is_empty());
+    }
+
+    #[test]
+    fn disc_replace_and_short_cut_helpers() {
+        let mut cfg = TriggerConfig::default();
+        let snap_on = crate::protocol::PlcSnapshot {
+            p0: 1 << 5, // P005 ON
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_off = crate::protocol::PlcSnapshot {
+            p0: 0,
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+
+        // Disabled by default
+        assert!(!cfg.is_disc_replace(Some(&snap_on)));
+        assert!(!cfg.is_disc_replace(None));
+
+        // Active-high (ON = replace disc)
+        cfg.disc_bit_idx = Some(5); // P005
+        cfg.disc_active_on = true;
+        assert!(!cfg.is_disc_replace(None));
+        assert!(cfg.is_disc_replace(Some(&snap_on)));
+        assert!(!cfg.is_disc_replace(Some(&snap_off)));
+        assert_eq!(cfg.disc_bit_name(), Some("P005"));
+
+        // Active-low (OFF = replace disc)
+        cfg.disc_active_on = false;
+        assert!(!cfg.is_disc_replace(Some(&snap_on)));
+        assert!(cfg.is_disc_replace(Some(&snap_off)));
+
+        // Short-cut threshold
+        assert!(is_short_cut(0.0));
+        assert!(is_short_cut(59.99));
+        assert!(!is_short_cut(60.0));
+        assert!(!is_short_cut(75.5));
     }
 }

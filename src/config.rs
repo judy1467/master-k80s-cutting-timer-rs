@@ -72,6 +72,12 @@ impl AppConfig {
             .get(self.default_trigger.end_bit_idx)
             .copied()
             .unwrap_or("P040");
+        let disc_bit = self.default_trigger.disc_bit_name().unwrap_or("NONE");
+        let disc_active = if self.default_trigger.disc_active_on {
+            "on"
+        } else {
+            "off"
+        };
 
         let station_spec = protocol::format_stations(&self.stations);
         let mut out = format!(
@@ -84,7 +90,9 @@ impl AppConfig {
              start_bit = {}\r\n\
              start_edge = {}\r\n\
              end_bit = {}\r\n\
-             end_edge = {}\r\n",
+             end_edge = {}\r\n\
+             disc_bit = {}\r\n\
+             disc_active = {}\r\n",
             self.host.trim(),
             self.port,
             station_spec,
@@ -94,6 +102,8 @@ impl AppConfig {
             self.default_trigger.start_edge.as_config_str(),
             end_bit,
             self.default_trigger.end_edge.as_config_str(),
+            disc_bit,
+            disc_active,
         );
 
         for (&st, trig) in &self.station_triggers {
@@ -105,19 +115,25 @@ impl AppConfig {
                 .get(trig.end_bit_idx)
                 .copied()
                 .unwrap_or("P040");
+            let st_disc = trig.disc_bit_name().unwrap_or("NONE");
+            let st_disc_active = if trig.disc_active_on { "on" } else { "off" };
             out.push_str(&format!(
                 "\r\n[station.{}]\r\n\
                  auto_enabled = {}\r\n\
                  start_bit = {}\r\n\
                  start_edge = {}\r\n\
                  end_bit = {}\r\n\
-                 end_edge = {}\r\n",
+                 end_edge = {}\r\n\
+                 disc_bit = {}\r\n\
+                 disc_active = {}\r\n",
                 st,
                 trig.auto_enabled,
                 st_start,
                 trig.start_edge.as_config_str(),
                 st_end,
                 trig.end_edge.as_config_str(),
+                st_disc,
+                st_disc_active,
             ));
         }
 
@@ -151,6 +167,19 @@ impl AppConfig {
                     trig.end_edge = edge;
                 }
             }
+            "disc_bit" => {
+                let lower = val.trim().to_ascii_lowercase();
+                if lower.is_empty() || matches!(lower.as_str(), "none" | "off" | "미사용") {
+                    trig.disc_bit_idx = None;
+                } else if let Some(idx) = protocol::bit_index(val) {
+                    trig.disc_bit_idx = Some(idx);
+                }
+            }
+            "disc_active" => match val.trim().to_ascii_lowercase().as_str() {
+                "on" | "high" | "true" | "1" | "rising" => trig.disc_active_on = true,
+                "off" | "low" | "false" | "0" | "falling" => trig.disc_active_on = false,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -244,6 +273,8 @@ mod tests {
                 start_edge: TriggerEdge::OnRising,
                 end_bit_idx: 34, // P042
                 end_edge: TriggerEdge::OnFalling,
+                disc_bit_idx: Some(5), // P005
+                disc_active_on: false,
             },
             station_triggers: BTreeMap::new(),
         };
@@ -252,6 +283,8 @@ mod tests {
         assert!(text.contains("station = 0-2,5"));
         assert!(text.contains("start_bit = P003"));
         assert!(text.contains("end_bit = P042"));
+        assert!(text.contains("disc_bit = P005"));
+        assert!(text.contains("disc_active = off"));
 
         let parsed = AppConfig::from_ini_str(&text);
         assert_eq!(parsed, cfg);
@@ -270,6 +303,8 @@ mod tests {
                 start_edge: TriggerEdge::OnRising,
                 end_bit_idx: 32, // P040
                 end_edge: TriggerEdge::OnFalling,
+                disc_bit_idx: None,
+                disc_active_on: true,
             },
             station_triggers: BTreeMap::new(),
         };
@@ -280,6 +315,8 @@ mod tests {
             start_edge: TriggerEdge::OnRising,
             end_bit_idx: 1, // P001
             end_edge: TriggerEdge::OnFalling,
+            disc_bit_idx: Some(6), // P006
+            disc_active_on: true,
         };
         let t1 = TriggerConfig {
             auto_enabled: false,
@@ -287,6 +324,8 @@ mod tests {
             start_edge: TriggerEdge::OnFalling,
             end_bit_idx: 34, // P042
             end_edge: TriggerEdge::OnRising,
+            disc_bit_idx: None,
+            disc_active_on: false,
         };
         cfg.set_trigger_for(0, t0.clone());
         cfg.set_trigger_for(1, t1.clone());
@@ -333,5 +372,25 @@ mod tests {
             parsed.default_trigger.end_bit_idx,
             protocol::bit_index("P01A").unwrap()
         );
+        // Missing disc_bit / disc_active keep defaults (disabled, active-high)
+        assert_eq!(parsed.default_trigger.disc_bit_idx, None);
+        assert!(parsed.default_trigger.disc_active_on);
+    }
+
+    #[test]
+    fn disc_bit_invalid_and_none_values() {
+        let ini = "disc_bit = INVALID\r\ndisc_active = bogus\r\n";
+        let parsed = AppConfig::from_ini_str(ini);
+        assert_eq!(parsed.default_trigger.disc_bit_idx, None);
+        assert!(parsed.default_trigger.disc_active_on);
+
+        let ini_none = "disc_bit = p007\r\n[station.1]\r\ndisc_bit = NONE\r\ndisc_active = off\r\n";
+        let parsed2 = AppConfig::from_ini_str(ini_none);
+        assert_eq!(
+            parsed2.default_trigger.disc_bit_idx,
+            protocol::bit_index("P007")
+        );
+        assert_eq!(parsed2.trigger_for(1).disc_bit_idx, None);
+        assert!(!parsed2.trigger_for(1).disc_active_on);
     }
 }

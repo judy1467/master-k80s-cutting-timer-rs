@@ -20,6 +20,8 @@ use cutting_timer::timer::{
 };
 
 const MAX_COMM_LOG_LINES: usize = 300;
+const SHORT_CUT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xD3, 0x2F, 0x2F);
+const DISC_ALERT_BG: egui::Color32 = egui::Color32::from_rgb(0xB7, 0x1C, 0x1C);
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -51,6 +53,7 @@ struct StationState {
     engine: CuttingTimerEngine,
     warn_repeat_cnt: u32,
     last_warn_msg: String,
+    disc_replace_active: bool,
 }
 
 impl StationState {
@@ -64,6 +67,7 @@ impl StationState {
             engine: CuttingTimerEngine::new(initial_count),
             warn_repeat_cnt: 0,
             last_warn_msg: String::new(),
+            disc_replace_active: false,
         }
     }
 
@@ -260,7 +264,10 @@ impl App {
             );
             let card = egui::Rect::from_min_size(min, egui::vec2(cw, ch));
             let running = st.engine.is_running();
-            let bg = if running {
+            let disc_replace = st.disc_replace_active;
+            let bg = if disc_replace {
+                DISC_ALERT_BG
+            } else if running {
                 egui::Color32::from_rgb(0x0D, 0x47, 0xA1)
             } else {
                 match st.link {
@@ -291,28 +298,65 @@ impl App {
             );
 
             // main value
-            let (main_text, sub_text) = if running {
-                (
-                    format!("{:.1}", st.engine.display_elapsed_secs()),
-                    "측정 중...".to_string(),
-                )
+            let center_pos = card.center() + egui::vec2(0.0, ch * 0.02);
+            let sub_text = if disc_replace {
+                let disc_font = (ch * 0.28).min(cw * 0.155).clamp(16.0, 240.0);
+                painter.text(
+                    center_pos,
+                    egui::Align2::CENTER_CENTER,
+                    "디스크 교체",
+                    egui::FontId::proportional(disc_font),
+                    white,
+                );
+                match st.trigger_cfg.disc_bit_name() {
+                    Some(name) => format!("디스크 교체 센서 감지 ({})", name),
+                    None => "디스크 교체 센서 감지".to_string(),
+                }
+            } else if running {
+                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
+                painter.text(
+                    center_pos,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.1} 초", st.engine.display_elapsed_secs()),
+                    egui::FontId::proportional(big),
+                    white,
+                );
+                "측정 중...".to_string()
             } else if let Some(last) = st.engine.history().front() {
                 let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
-                (
-                    format!("{:.2}", last.elapsed_secs),
-                    format!("마지막 절단 종료 {}", end_time),
-                )
+                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
+                let main_label = format!("{:.2} 초", last.elapsed_secs);
+                if cutting_timer::timer::is_short_cut(last.elapsed_secs) {
+                    let galley = painter.layout_no_wrap(
+                        main_label,
+                        egui::FontId::proportional(big),
+                        SHORT_CUT_COLOR,
+                    );
+                    let pad = egui::vec2(big * 0.22, big * 0.08);
+                    let pill = egui::Rect::from_center_size(center_pos, galley.size() + pad * 2.0);
+                    painter.rect_filled(pill, (big * 0.18).clamp(6.0, 28.0), white);
+                    painter.galley(pill.center() - galley.size() * 0.5, galley, SHORT_CUT_COLOR);
+                } else {
+                    painter.text(
+                        center_pos,
+                        egui::Align2::CENTER_CENTER,
+                        main_label,
+                        egui::FontId::proportional(big),
+                        white,
+                    );
+                }
+                format!("마지막 절단 종료 {}", end_time)
             } else {
-                ("-".to_string(), "절단 기록 없음".to_string())
+                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
+                painter.text(
+                    center_pos,
+                    egui::Align2::CENTER_CENTER,
+                    "- 초",
+                    egui::FontId::proportional(big),
+                    white,
+                );
+                "절단 기록 없음".to_string()
             };
-            let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
-            painter.text(
-                card.center() + egui::vec2(0.0, ch * 0.02),
-                egui::Align2::CENTER_CENTER,
-                format!("{} 초", main_text),
-                egui::FontId::proportional(big),
-                white,
-            );
             painter.text(
                 card.center_bottom() + egui::vec2(0.0, -ch * 0.05),
                 egui::Align2::CENTER_BOTTOM,
@@ -439,6 +483,7 @@ impl App {
         let is_multi = self.is_multi_station();
         for st in self.stations.values_mut() {
             st.link = StationLinkState::Waiting;
+            st.disc_replace_active = false;
             if let Some(abort_msg) = st.engine.abort_auto_if_running("모니터링 중지") {
                 logs.push(if is_multi {
                     format!("[국번 {:02}] {}", st.station, abort_msg)
@@ -551,6 +596,7 @@ impl App {
                 } => {
                     let prefix = self.format_station_prefix(station);
                     let mut recovered = false;
+                    let mut disc_log = None;
                     let outcome = if let Some(st) = self.stations.get_mut(&station) {
                         if st.warn_repeat_cnt > 0 {
                             recovered = true;
@@ -559,6 +605,16 @@ impl App {
                         st.link = StationLinkState::Ok;
                         st.snapshot = Some(snapshot);
                         st.d1_value = Some(snapshot.d1);
+                        let disc_now = st.trigger_cfg.is_disc_replace(Some(&snapshot));
+                        if disc_now != st.disc_replace_active {
+                            st.disc_replace_active = disc_now;
+                            let bit_desc = st.trigger_cfg.disc_bit_name().unwrap_or("센서");
+                            disc_log = Some(if disc_now {
+                                format!("{}⚠ 디스크 교체 신호 감지 ({})", prefix, bit_desc)
+                            } else {
+                                format!("{}디스크 교체 신호 해제 ({})", prefix, bit_desc)
+                            });
+                        }
                         let bits = snapshot.to_bit_map();
                         st.engine.process_bits(bits, &st.trigger_cfg)
                     } else {
@@ -567,6 +623,9 @@ impl App {
 
                     if recovered {
                         self.push_log(&format!("{}PLC 통신 정상 복구됨", prefix));
+                    }
+                    if let Some(msg) = disc_log {
+                        self.push_log(&msg);
                     }
                     self.update_overall_status();
 
@@ -864,38 +923,46 @@ impl eframe::App for App {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label("표시 국번:");
-                        let station_ids: Vec<(u8, StationLinkState, u64)> = self
+                        let station_ids: Vec<(u8, StationLinkState, u64, bool)> = self
                             .stations
                             .values()
-                            .map(|s| (s.station, s.link, s.engine.cut_count()))
+                            .map(|s| (s.station, s.link, s.engine.cut_count(), s.disc_replace_active))
                             .collect();
-                        for (st_id, link, cuts) in station_ids {
+                        for (st_id, link, cuts, disc_replace) in station_ids {
                             let selected = st_id == self.selected_station;
-                            let (dot, dot_color) = match link {
-                                StationLinkState::Ok => {
-                                    ("●", egui::Color32::from_rgb(0x27, 0xAE, 0x60))
-                                }
-                                StationLinkState::Warn => {
-                                    ("▲", egui::Color32::from_rgb(0xE6, 0x7E, 0x22))
-                                }
-                                StationLinkState::Waiting => {
-                                    ("○", egui::Color32::from_rgb(0x88, 0x88, 0x88))
+                            let (dot, dot_color) = if disc_replace {
+                                ("⚠", SHORT_CUT_COLOR)
+                            } else {
+                                match link {
+                                    StationLinkState::Ok => {
+                                        ("●", egui::Color32::from_rgb(0x27, 0xAE, 0x60))
+                                    }
+                                    StationLinkState::Warn => {
+                                        ("▲", egui::Color32::from_rgb(0xE6, 0x7E, 0x22))
+                                    }
+                                    StationLinkState::Waiting => {
+                                        ("○", egui::Color32::from_rgb(0x88, 0x88, 0x88))
+                                    }
                                 }
                             };
-                            let text = egui::RichText::new(format!(
-                                "{} {}번 ({}회)",
-                                dot, st_id, cuts
-                            ))
-                            .color(if selected {
+                            let label = if disc_replace {
+                                format!("{} {}번 ({}회) [교체]", dot, st_id, cuts)
+                            } else {
+                                format!("{} {}번 ({}회)", dot, st_id, cuts)
+                            };
+                            let text = egui::RichText::new(label).color(if selected || disc_replace {
                                 egui::Color32::WHITE
                             } else {
                                 dot_color
                             });
-                            let btn = egui::Button::new(text).fill(if selected {
+                            let fill = if disc_replace {
+                                DISC_ALERT_BG
+                            } else if selected {
                                 egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
                             } else {
                                 egui::Color32::from_rgb(0xF0, 0xF0, 0xF0)
-                            });
+                            };
+                            let btn = egui::Button::new(text).fill(fill);
                             if ui.add(btn).clicked() {
                                 self.selected_station = st_id;
                             }
@@ -1078,6 +1145,36 @@ impl eframe::App for App {
                         cfg.end_edge = end_edge;
                     };
 
+                    let draw_disc = |ui: &mut egui::Ui, cfg: &mut TriggerConfig| {
+                        ui.label("디스크 교체 신호:");
+                        let mut disc_sel = cfg.disc_bit_idx;
+                        let selected_label = disc_sel
+                            .and_then(|i| protocol::ALL_BITS.get(i).copied())
+                            .unwrap_or("미사용");
+                        egui::ComboBox::from_id_salt(("disc_bit", sel_station))
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut disc_sel, None, "미사용");
+                                for (i, name) in protocol::ALL_BITS.iter().enumerate() {
+                                    ui.selectable_value(&mut disc_sel, Some(i), *name);
+                                }
+                            });
+                        cfg.disc_bit_idx = disc_sel;
+
+                        ui.label("  동작:");
+                        ui.add_enabled_ui(cfg.disc_bit_idx.is_some(), |ui| {
+                            let mut active_on = cfg.disc_active_on;
+                            let active_label = if active_on { "ON 일 때" } else { "OFF 일 때" };
+                            egui::ComboBox::from_id_salt(("disc_active", sel_station))
+                                .selected_text(active_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut active_on, true, "ON 일 때");
+                                    ui.selectable_value(&mut active_on, false, "OFF 일 때");
+                                });
+                            cfg.disc_active_on = active_on;
+                        });
+                    };
+
                     if ui.available_width() >= 860.0 {
                         ui.horizontal(|ui| {
                             draw_start(ui, &mut st_state.trigger_cfg);
@@ -1086,6 +1183,22 @@ impl eframe::App for App {
                             ui.add_space(16.0);
                             draw_end(ui, &mut st_state.trigger_cfg);
                         });
+                        ui.horizontal(|ui| {
+                            draw_disc(ui, &mut st_state.trigger_cfg);
+                            ui.add_space(24.0);
+                            ui.separator();
+                            ui.add_space(16.0);
+                            ui.checkbox(
+                                &mut st_state.trigger_cfg.auto_enabled,
+                                "자동 측정 활성화",
+                            );
+                            if is_multi {
+                                ui.add_space(12.0);
+                                if ui.button("현재 신호 설정을 전체 국번에 동일 적용").clicked() {
+                                    apply_all_trigger = Some(st_state.trigger_cfg.clone());
+                                }
+                            }
+                        });
                     } else {
                         ui.horizontal(|ui| {
                             draw_start(ui, &mut st_state.trigger_cfg);
@@ -1093,24 +1206,28 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             draw_end(ui, &mut st_state.trigger_cfg);
                         });
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(
-                            &mut st_state.trigger_cfg.auto_enabled,
-                            "자동 측정 활성화",
-                        );
-                        if is_multi {
-                            ui.add_space(12.0);
-                            if ui.button("현재 신호 설정을 전체 국번에 동일 적용").clicked() {
-                                apply_all_trigger = Some(st_state.trigger_cfg.clone());
+                        ui.horizontal(|ui| {
+                            draw_disc(ui, &mut st_state.trigger_cfg);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut st_state.trigger_cfg.auto_enabled,
+                                "자동 측정 활성화",
+                            );
+                            if is_multi {
+                                ui.add_space(12.0);
+                                if ui.button("현재 신호 설정을 전체 국번에 동일 적용").clicked() {
+                                    apply_all_trigger = Some(st_state.trigger_cfg.clone());
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 });
                 if st_state.trigger_cfg != prev_trigger {
                     trigger_changed = true;
                     updated_trigger = Some(st_state.trigger_cfg.clone());
+                    st_state.disc_replace_active =
+                        st_state.trigger_cfg.is_disc_replace(st_state.snapshot.as_ref());
                 }
             }
 
@@ -1118,6 +1235,8 @@ impl eframe::App for App {
                 self.saved_config.default_trigger = all_cfg.clone();
                 for (&st_id, state) in self.stations.iter_mut() {
                     state.trigger_cfg = all_cfg.clone();
+                    state.disc_replace_active =
+                        state.trigger_cfg.is_disc_replace(state.snapshot.as_ref());
                     self.saved_config.set_trigger_for(st_id, all_cfg.clone());
                 }
                 self.persist_config();
@@ -1132,9 +1251,15 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 4: 절단 타이머 ────────────────────────────────────
-            let (phase, elapsed) = match self.stations.get(&sel_station) {
-                Some(s) => (s.engine.phase(), s.engine.display_elapsed_secs()),
-                None => (cutting_timer::timer::TimerPhase::Idle, 0.0),
+            let (phase, elapsed, disc_replace, disc_bit_name) = match self.stations.get(&sel_station)
+            {
+                Some(s) => (
+                    s.engine.phase(),
+                    s.engine.display_elapsed_secs(),
+                    s.disc_replace_active,
+                    s.trigger_cfg.disc_bit_name(),
+                ),
+                None => (cutting_timer::timer::TimerPhase::Idle, 0.0, false, None),
             };
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1143,22 +1268,44 @@ impl eframe::App for App {
                 let phase_font = (14.0 * btn_scale).clamp(13.0, 20.0);
 
                 ui.vertical_centered(|ui| {
-                    let phase_color = match phase {
-                        cutting_timer::timer::TimerPhase::Idle => {
-                            egui::Color32::from_rgb(0x55, 0x55, 0x55)
-                        }
-                        cutting_timer::timer::TimerPhase::Running => {
-                            egui::Color32::from_rgb(0x0A, 0x7D, 0x2C)
-                        }
-                        cutting_timer::timer::TimerPhase::Completed => {
-                            egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
-                        }
-                    };
-                    let phase_label = if is_multi {
-                        format!("[국번 {:02}] {}", sel_station, phase.label())
+                    let (phase_label, phase_color, main_text, main_color) = if disc_replace {
+                        let sensor_info = match disc_bit_name {
+                            Some(name) => format!("디스크 교체 필요 ({})", name),
+                            None => "디스크 교체 필요".to_string(),
+                        };
+                        let label = if is_multi {
+                            format!("[국번 {:02}] {}", sel_station, sensor_info)
+                        } else {
+                            sensor_info
+                        };
+                        (label, SHORT_CUT_COLOR, "디스크 교체".to_string(), SHORT_CUT_COLOR)
                     } else {
-                        phase.label().to_string()
+                        let p_color = match phase {
+                            cutting_timer::timer::TimerPhase::Idle => {
+                                egui::Color32::from_rgb(0x55, 0x55, 0x55)
+                            }
+                            cutting_timer::timer::TimerPhase::Running => {
+                                egui::Color32::from_rgb(0x0A, 0x7D, 0x2C)
+                            }
+                            cutting_timer::timer::TimerPhase::Completed => {
+                                egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
+                            }
+                        };
+                        let p_label = if is_multi {
+                            format!("[국번 {:02}] {}", sel_station, phase.label())
+                        } else {
+                            phase.label().to_string()
+                        };
+                        let m_color = if phase == cutting_timer::timer::TimerPhase::Completed
+                            && cutting_timer::timer::is_short_cut(elapsed)
+                        {
+                            SHORT_CUT_COLOR
+                        } else {
+                            egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)
+                        };
+                        (p_label, p_color, format!("{:.2} 초", elapsed), m_color)
                     };
+
                     ui.label(
                         egui::RichText::new(phase_label)
                             .color(phase_color)
@@ -1166,10 +1313,10 @@ impl eframe::App for App {
                     );
 
                     ui.label(
-                        egui::RichText::new(format!("{:.2} 초", elapsed))
+                        egui::RichText::new(main_text)
                             .size(timer_font)
                             .strong()
-                            .color(egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)),
+                            .color(main_color),
                     );
 
                     let btn_w = (104.0 * btn_scale).round();
@@ -1321,15 +1468,21 @@ impl eframe::App for App {
                                                     .size(table_font),
                                             ),
                                         );
+                                        let dur_text = egui::RichText::new(format!(
+                                            "{:.2} 초",
+                                            row.elapsed_secs
+                                        ))
+                                        .size(table_font);
+                                        let dur_text = if cutting_timer::timer::is_short_cut(
+                                            row.elapsed_secs,
+                                        ) {
+                                            dur_text.color(SHORT_CUT_COLOR).strong()
+                                        } else {
+                                            dur_text
+                                        };
                                         ui.add_sized(
                                             [col_dur, row_h - 2.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "{:.2} 초",
-                                                    row.elapsed_secs
-                                                ))
-                                                .size(table_font),
-                                            ),
+                                            egui::Label::new(dur_text),
                                         );
                                     });
                                 }
