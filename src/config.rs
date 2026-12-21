@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::protocol;
-use crate::timer::{TriggerConfig, TriggerEdge};
+use crate::timer::{DiscCondition, TriggerConfig, TriggerEdge};
 
 pub fn default_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -63,6 +63,68 @@ impl AppConfig {
         }
     }
 
+    fn format_disc_conditions(conditions: &[DiscCondition]) -> String {
+        if conditions.is_empty() {
+            return "NONE".to_string();
+        }
+        conditions
+            .iter()
+            .filter_map(|c| {
+                let name = c.bit_name()?;
+                let level = if c.active_on { "on" } else { "off" };
+                Some(format!("{}:{}", name, level))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn parse_active_flag(val: &str) -> Option<bool> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "on" | "high" | "true" | "1" | "rising" => Some(true),
+            "off" | "low" | "false" | "0" | "falling" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn parse_disc_conditions(val: &str) -> Option<Vec<DiscCondition>> {
+        let trimmed = val.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || matches!(lower.as_str(), "none" | "off" | "미사용") {
+            return Some(Vec::new());
+        }
+        let mut parsed = Vec::new();
+        for token in trimmed.split(',') {
+            let tok = token.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let (bit_str, active_on) = if let Some((b, s)) = tok.split_once(':') {
+                let Some(flag) = Self::parse_active_flag(s) else {
+                    continue;
+                };
+                (b.trim(), flag)
+            } else if let Some((b, s)) = tok.split_once('=') {
+                let Some(flag) = Self::parse_active_flag(s) else {
+                    continue;
+                };
+                (b.trim(), flag)
+            } else {
+                (tok, true)
+            };
+            if let Some(idx) = protocol::bit_index(bit_str) {
+                parsed.push(DiscCondition {
+                    bit_idx: idx,
+                    active_on,
+                });
+            }
+        }
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
+
     pub fn to_ini_string(&self) -> String {
         let start_bit = protocol::ALL_BITS
             .get(self.default_trigger.start_bit_idx)
@@ -72,12 +134,7 @@ impl AppConfig {
             .get(self.default_trigger.end_bit_idx)
             .copied()
             .unwrap_or("P040");
-        let disc_bit = self.default_trigger.disc_bit_name().unwrap_or("NONE");
-        let disc_active = if self.default_trigger.disc_active_on {
-            "on"
-        } else {
-            "off"
-        };
+        let disc_conditions = Self::format_disc_conditions(&self.default_trigger.disc_conditions);
 
         let station_spec = protocol::format_stations(&self.stations);
         let mut out = format!(
@@ -91,8 +148,7 @@ impl AppConfig {
              start_edge = {}\r\n\
              end_bit = {}\r\n\
              end_edge = {}\r\n\
-             disc_bit = {}\r\n\
-             disc_active = {}\r\n",
+             disc_conditions = {}\r\n",
             self.host.trim(),
             self.port,
             station_spec,
@@ -102,8 +158,7 @@ impl AppConfig {
             self.default_trigger.start_edge.as_config_str(),
             end_bit,
             self.default_trigger.end_edge.as_config_str(),
-            disc_bit,
-            disc_active,
+            disc_conditions,
         );
 
         for (&st, trig) in &self.station_triggers {
@@ -115,8 +170,7 @@ impl AppConfig {
                 .get(trig.end_bit_idx)
                 .copied()
                 .unwrap_or("P040");
-            let st_disc = trig.disc_bit_name().unwrap_or("NONE");
-            let st_disc_active = if trig.disc_active_on { "on" } else { "off" };
+            let st_disc = Self::format_disc_conditions(&trig.disc_conditions);
             out.push_str(&format!(
                 "\r\n[station.{}]\r\n\
                  auto_enabled = {}\r\n\
@@ -124,8 +178,7 @@ impl AppConfig {
                  start_edge = {}\r\n\
                  end_bit = {}\r\n\
                  end_edge = {}\r\n\
-                 disc_bit = {}\r\n\
-                 disc_active = {}\r\n",
+                 disc_conditions = {}\r\n",
                 st,
                 trig.auto_enabled,
                 st_start,
@@ -133,14 +186,18 @@ impl AppConfig {
                 st_end,
                 trig.end_edge.as_config_str(),
                 st_disc,
-                st_disc_active,
             ));
         }
 
         out
     }
 
-    fn apply_trigger_kv(trig: &mut TriggerConfig, key: &str, val: &str) {
+    fn apply_trigger_kv(
+        trig: &mut TriggerConfig,
+        key: &str,
+        val: &str,
+        legacy_active: &mut bool,
+    ) {
         match key {
             "auto_enabled" => match val.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => trig.auto_enabled = true,
@@ -167,19 +224,31 @@ impl AppConfig {
                     trig.end_edge = edge;
                 }
             }
+            "disc_conditions" => {
+                if let Some(conds) = Self::parse_disc_conditions(val) {
+                    trig.disc_conditions = conds;
+                }
+            }
+            // Legacy v0.4.0 single-sensor keys
             "disc_bit" => {
                 let lower = val.trim().to_ascii_lowercase();
                 if lower.is_empty() || matches!(lower.as_str(), "none" | "off" | "미사용") {
-                    trig.disc_bit_idx = None;
+                    trig.disc_conditions.clear();
                 } else if let Some(idx) = protocol::bit_index(val) {
-                    trig.disc_bit_idx = Some(idx);
+                    trig.disc_conditions = vec![DiscCondition {
+                        bit_idx: idx,
+                        active_on: *legacy_active,
+                    }];
                 }
             }
-            "disc_active" => match val.trim().to_ascii_lowercase().as_str() {
-                "on" | "high" | "true" | "1" | "rising" => trig.disc_active_on = true,
-                "off" | "low" | "false" | "0" | "falling" => trig.disc_active_on = false,
-                _ => {}
-            },
+            "disc_active" => {
+                if let Some(flag) = Self::parse_active_flag(val) {
+                    *legacy_active = flag;
+                    if trig.disc_conditions.len() == 1 {
+                        trig.disc_conditions[0].active_on = flag;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -188,6 +257,8 @@ impl AppConfig {
         let mut cfg = Self::default();
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut current_station: Option<u8> = None;
+        let mut global_legacy_active = true;
+        let mut station_legacy_active = true;
 
         for line in text.lines() {
             let trimmed = line.trim();
@@ -200,6 +271,7 @@ impl AppConfig {
                     if let Ok(st) = rest.trim().parse::<u8>() {
                         if st <= 31 {
                             current_station = Some(st);
+                            station_legacy_active = true;
                             let default_trig = cfg.default_trigger.clone();
                             cfg.station_triggers.entry(st).or_insert(default_trig);
                             continue;
@@ -219,7 +291,7 @@ impl AppConfig {
             if let Some(st) = current_station {
                 let default_trig = cfg.default_trigger.clone();
                 let entry = cfg.station_triggers.entry(st).or_insert(default_trig);
-                Self::apply_trigger_kv(entry, &key, val);
+                Self::apply_trigger_kv(entry, &key, val, &mut station_legacy_active);
                 continue;
             }
 
@@ -248,7 +320,12 @@ impl AppConfig {
                         }
                     }
                 }
-                other => Self::apply_trigger_kv(&mut cfg.default_trigger, other, val),
+                other => Self::apply_trigger_kv(
+                    &mut cfg.default_trigger,
+                    other,
+                    val,
+                    &mut global_legacy_active,
+                ),
             }
         }
 
@@ -273,8 +350,16 @@ mod tests {
                 start_edge: TriggerEdge::OnRising,
                 end_bit_idx: 34, // P042
                 end_edge: TriggerEdge::OnFalling,
-                disc_bit_idx: Some(5), // P005
-                disc_active_on: false,
+                disc_conditions: vec![
+                    DiscCondition {
+                        bit_idx: 5, // P005
+                        active_on: false,
+                    },
+                    DiscCondition {
+                        bit_idx: 32, // P040
+                        active_on: true,
+                    },
+                ],
             },
             station_triggers: BTreeMap::new(),
         };
@@ -283,8 +368,7 @@ mod tests {
         assert!(text.contains("station = 0-2,5"));
         assert!(text.contains("start_bit = P003"));
         assert!(text.contains("end_bit = P042"));
-        assert!(text.contains("disc_bit = P005"));
-        assert!(text.contains("disc_active = off"));
+        assert!(text.contains("disc_conditions = P005:off, P040:on"));
 
         let parsed = AppConfig::from_ini_str(&text);
         assert_eq!(parsed, cfg);
@@ -303,8 +387,10 @@ mod tests {
                 start_edge: TriggerEdge::OnRising,
                 end_bit_idx: 32, // P040
                 end_edge: TriggerEdge::OnFalling,
-                disc_bit_idx: None,
-                disc_active_on: true,
+                disc_conditions: vec![DiscCondition {
+                    bit_idx: 4, // P004
+                    active_on: true,
+                }],
             },
             station_triggers: BTreeMap::new(),
         };
@@ -315,8 +401,16 @@ mod tests {
             start_edge: TriggerEdge::OnRising,
             end_bit_idx: 1, // P001
             end_edge: TriggerEdge::OnFalling,
-            disc_bit_idx: Some(6), // P006
-            disc_active_on: true,
+            disc_conditions: vec![
+                DiscCondition {
+                    bit_idx: 6, // P006
+                    active_on: true,
+                },
+                DiscCondition {
+                    bit_idx: 7, // P007
+                    active_on: false,
+                },
+            ],
         };
         let t1 = TriggerConfig {
             auto_enabled: false,
@@ -324,8 +418,7 @@ mod tests {
             start_edge: TriggerEdge::OnFalling,
             end_bit_idx: 34, // P042
             end_edge: TriggerEdge::OnRising,
-            disc_bit_idx: None,
-            disc_active_on: false,
+            disc_conditions: Vec::new(),
         };
         cfg.set_trigger_for(0, t0.clone());
         cfg.set_trigger_for(1, t1.clone());
@@ -372,25 +465,37 @@ mod tests {
             parsed.default_trigger.end_bit_idx,
             protocol::bit_index("P01A").unwrap()
         );
-        // Missing disc_bit / disc_active keep defaults (disabled, active-high)
-        assert_eq!(parsed.default_trigger.disc_bit_idx, None);
-        assert!(parsed.default_trigger.disc_active_on);
+        // Missing disc_conditions keeps empty default (disabled)
+        assert!(parsed.default_trigger.disc_conditions.is_empty());
     }
 
     #[test]
-    fn disc_bit_invalid_and_none_values() {
-        let ini = "disc_bit = INVALID\r\ndisc_active = bogus\r\n";
-        let parsed = AppConfig::from_ini_str(ini);
-        assert_eq!(parsed.default_trigger.disc_bit_idx, None);
-        assert!(parsed.default_trigger.disc_active_on);
-
-        let ini_none = "disc_bit = p007\r\n[station.1]\r\ndisc_bit = NONE\r\ndisc_active = off\r\n";
-        let parsed2 = AppConfig::from_ini_str(ini_none);
+    fn disc_conditions_legacy_and_partial_invalid_values() {
+        let legacy = "disc_active = off\r\ndisc_bit = p007\r\n[station.1]\r\ndisc_bit = NONE\r\n";
+        let parsed = AppConfig::from_ini_str(legacy);
         assert_eq!(
-            parsed2.default_trigger.disc_bit_idx,
-            protocol::bit_index("P007")
+            parsed.default_trigger.disc_conditions,
+            vec![DiscCondition {
+                bit_idx: protocol::bit_index("P007").unwrap(),
+                active_on: false,
+            }]
         );
-        assert_eq!(parsed2.trigger_for(1).disc_bit_idx, None);
-        assert!(!parsed2.trigger_for(1).disc_active_on);
+        assert!(parsed.trigger_for(1).disc_conditions.is_empty());
+
+        let mixed = "disc_conditions = p005:on, INVALID:on, P006=off, P007:bogus\r\n";
+        let parsed2 = AppConfig::from_ini_str(mixed);
+        assert_eq!(
+            parsed2.default_trigger.disc_conditions,
+            vec![
+                DiscCondition {
+                    bit_idx: protocol::bit_index("P005").unwrap(),
+                    active_on: true,
+                },
+                DiscCondition {
+                    bit_idx: protocol::bit_index("P006").unwrap(),
+                    active_on: false,
+                },
+            ]
+        );
     }
 }

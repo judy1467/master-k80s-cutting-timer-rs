@@ -85,6 +85,37 @@ pub struct CutRecord {
 }
 
 // ---------------------------------------------------------------------------
+// DiscCondition
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscCondition {
+    /// Contact index in `crate::protocol::ALL_BITS`.
+    pub bit_idx: usize,
+    /// `true` when this condition matches while the contact is ON.
+    pub active_on: bool,
+}
+
+impl DiscCondition {
+    pub fn bit_name(&self) -> Option<&'static str> {
+        crate::protocol::ALL_BITS.get(self.bit_idx).copied()
+    }
+
+    pub fn matches(&self, bit_map: &[bool; 48]) -> bool {
+        if self.bit_idx >= bit_map.len() {
+            return false;
+        }
+        bit_map[self.bit_idx] == self.active_on
+    }
+
+    pub fn format_label(&self) -> String {
+        let name = self.bit_name().unwrap_or("?");
+        let state = if self.active_on { "ON" } else { "OFF" };
+        format!("{}={}", name, state)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TriggerConfig
 // ---------------------------------------------------------------------------
 
@@ -95,10 +126,9 @@ pub struct TriggerConfig {
     pub start_edge: TriggerEdge,
     pub end_bit_idx: usize,
     pub end_edge: TriggerEdge,
-    /// Optional contact index in `protocol::ALL_BITS` indicating blade wear.
-    pub disc_bit_idx: Option<usize>,
-    /// `true` when the contact is active-high (ON = replace disc).
-    pub disc_active_on: bool,
+    /// All conditions must match (logical AND) to trigger "디스크 교체".
+    /// Empty means disabled.
+    pub disc_conditions: Vec<DiscCondition>,
 }
 
 impl Default for TriggerConfig {
@@ -109,30 +139,29 @@ impl Default for TriggerConfig {
             start_edge: TriggerEdge::OnRising,
             end_bit_idx: 32,
             end_edge: TriggerEdge::OnFalling,
-            disc_bit_idx: None,
-            disc_active_on: true,
+            disc_conditions: Vec::new(),
         }
     }
 }
 
 impl TriggerConfig {
     pub fn is_disc_replace(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
-        let Some(idx) = self
-            .disc_bit_idx
-            .filter(|&i| i < crate::protocol::ALL_BITS.len())
-        else {
+        if self.disc_conditions.is_empty() {
             return false;
-        };
+        }
         let Some(snap) = snapshot else {
             return false;
         };
-        let bit_on = snap.to_bit_map()[idx];
-        bit_on == self.disc_active_on
+        let bit_map = snap.to_bit_map();
+        self.disc_conditions.iter().all(|c| c.matches(&bit_map))
     }
 
-    pub fn disc_bit_name(&self) -> Option<&'static str> {
-        self.disc_bit_idx
-            .and_then(|i| crate::protocol::ALL_BITS.get(i).copied())
+    pub fn disc_conditions_summary(&self) -> String {
+        self.disc_conditions
+            .iter()
+            .map(DiscCondition::format_label)
+            .collect::<Vec<_>>()
+            .join(" & ")
     }
 }
 
@@ -606,35 +635,65 @@ mod tests {
     #[test]
     fn disc_replace_and_short_cut_helpers() {
         let mut cfg = TriggerConfig::default();
-        let snap_on = crate::protocol::PlcSnapshot {
-            p0: 1 << 5, // P005 ON
-            p1: 0,
-            p4: 0,
-            d1: 0,
-        };
-        let snap_off = crate::protocol::PlcSnapshot {
+        let snap_none = crate::protocol::PlcSnapshot {
             p0: 0,
             p1: 0,
             p4: 0,
             d1: 0,
         };
+        let snap_p5_only = crate::protocol::PlcSnapshot {
+            p0: 1 << 5, // P005 ON, P006 OFF
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_p5_p6 = crate::protocol::PlcSnapshot {
+            p0: (1 << 5) | (1 << 6), // P005 ON, P006 ON
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_p5_p6_p7 = crate::protocol::PlcSnapshot {
+            p0: (1 << 5) | (1 << 6) | (1 << 7),
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
 
-        // Disabled by default
-        assert!(!cfg.is_disc_replace(Some(&snap_on)));
+        // Disabled by default (empty condition list)
+        assert!(!cfg.is_disc_replace(Some(&snap_p5_p6)));
         assert!(!cfg.is_disc_replace(None));
 
-        // Active-high (ON = replace disc)
-        cfg.disc_bit_idx = Some(5); // P005
-        cfg.disc_active_on = true;
+        // Single condition: P005=ON
+        cfg.disc_conditions.push(DiscCondition {
+            bit_idx: 5,
+            active_on: true,
+        });
         assert!(!cfg.is_disc_replace(None));
-        assert!(cfg.is_disc_replace(Some(&snap_on)));
-        assert!(!cfg.is_disc_replace(Some(&snap_off)));
-        assert_eq!(cfg.disc_bit_name(), Some("P005"));
+        assert!(cfg.is_disc_replace(Some(&snap_p5_only)));
+        assert!(!cfg.is_disc_replace(Some(&snap_none)));
+        assert_eq!(cfg.disc_conditions_summary(), "P005=ON");
 
-        // Active-low (OFF = replace disc)
-        cfg.disc_active_on = false;
-        assert!(!cfg.is_disc_replace(Some(&snap_on)));
-        assert!(cfg.is_disc_replace(Some(&snap_off)));
+        // Two AND conditions: P005=ON & P006=ON
+        cfg.disc_conditions.push(DiscCondition {
+            bit_idx: 6,
+            active_on: true,
+        });
+        assert!(!cfg.is_disc_replace(Some(&snap_p5_only)));
+        assert!(cfg.is_disc_replace(Some(&snap_p5_p6)));
+        assert_eq!(cfg.disc_conditions_summary(), "P005=ON & P006=ON");
+
+        // Three AND conditions including active-low: P005=ON & P006=ON & P007=OFF
+        cfg.disc_conditions.push(DiscCondition {
+            bit_idx: 7,
+            active_on: false,
+        });
+        assert!(cfg.is_disc_replace(Some(&snap_p5_p6)));
+        assert!(!cfg.is_disc_replace(Some(&snap_p5_p6_p7)));
+        assert_eq!(
+            cfg.disc_conditions_summary(),
+            "P005=ON & P006=ON & P007=OFF"
+        );
 
         // Short-cut threshold
         assert!(is_short_cut(0.0));

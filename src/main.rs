@@ -16,7 +16,7 @@ use cutting_timer::csv_logger::{self, CsvLogger, CsvRow};
 use cutting_timer::poller::{self, PollerEvent, PollerHandle};
 use cutting_timer::protocol::{self, PlcSnapshot};
 use cutting_timer::timer::{
-    CuttingTimerEngine, TriggerConfig, TriggerEdge, TriggerOutcome,
+    CuttingTimerEngine, DiscCondition, TriggerConfig, TriggerEdge, TriggerOutcome,
 };
 
 const MAX_COMM_LOG_LINES: usize = 300;
@@ -308,9 +308,11 @@ impl App {
                     egui::FontId::proportional(disc_font),
                     white,
                 );
-                match st.trigger_cfg.disc_bit_name() {
-                    Some(name) => format!("디스크 교체 센서 감지 ({})", name),
-                    None => "디스크 교체 센서 감지".to_string(),
+                let summary = st.trigger_cfg.disc_conditions_summary();
+                if summary.is_empty() {
+                    "디스크 교체 센서 감지".to_string()
+                } else {
+                    format!("디스크 교체 조건 만족 ({})", summary)
                 }
             } else if running {
                 let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
@@ -357,15 +359,20 @@ impl App {
                 );
                 "절단 기록 없음".to_string()
             };
+            let bottom_text = if st.link == StationLinkState::Warn {
+                format!("⚠ 응답 없음 (마지막 값 표시) — {}", sub_text)
+            } else {
+                sub_text
+            };
+            let bottom_chars = bottom_text.chars().count().max(1) as f32;
+            let bottom_font = (ch * 0.09)
+                .min((cw * 0.92) / (bottom_chars * 0.65))
+                .clamp(10.0, 60.0);
             painter.text(
                 card.center_bottom() + egui::vec2(0.0, -ch * 0.05),
                 egui::Align2::CENTER_BOTTOM,
-                if st.link == StationLinkState::Warn {
-                    format!("⚠ 응답 없음 (마지막 값 표시) — {}", sub_text)
-                } else {
-                    sub_text
-                },
-                egui::FontId::proportional((ch * 0.09).clamp(10.0, 60.0)),
+                bottom_text,
+                egui::FontId::proportional(bottom_font),
                 soft,
             );
         }
@@ -608,11 +615,16 @@ impl App {
                         let disc_now = st.trigger_cfg.is_disc_replace(Some(&snapshot));
                         if disc_now != st.disc_replace_active {
                             st.disc_replace_active = disc_now;
-                            let bit_desc = st.trigger_cfg.disc_bit_name().unwrap_or("센서");
-                            disc_log = Some(if disc_now {
-                                format!("{}⚠ 디스크 교체 신호 감지 ({})", prefix, bit_desc)
+                            let summary = st.trigger_cfg.disc_conditions_summary();
+                            let detail = if summary.is_empty() {
+                                "센서".to_string()
                             } else {
-                                format!("{}디스크 교체 신호 해제 ({})", prefix, bit_desc)
+                                summary
+                            };
+                            disc_log = Some(if disc_now {
+                                format!("{}⚠ 디스크 교체 신호 감지 ({})", prefix, detail)
+                            } else {
+                                format!("{}디스크 교체 신호 해제 ({})", prefix, detail)
                             });
                         }
                         let bits = snapshot.to_bit_map();
@@ -1145,34 +1157,24 @@ impl eframe::App for App {
                         cfg.end_edge = end_edge;
                     };
 
-                    let draw_disc = |ui: &mut egui::Ui, cfg: &mut TriggerConfig| {
-                        ui.label("디스크 교체 신호:");
-                        let mut disc_sel = cfg.disc_bit_idx;
-                        let selected_label = disc_sel
-                            .and_then(|i| protocol::ALL_BITS.get(i).copied())
-                            .unwrap_or("미사용");
-                        egui::ComboBox::from_id_salt(("disc_bit", sel_station))
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut disc_sel, None, "미사용");
-                                for (i, name) in protocol::ALL_BITS.iter().enumerate() {
-                                    ui.selectable_value(&mut disc_sel, Some(i), *name);
-                                }
+                    let live_bits = st_state.snapshot.as_ref().map(PlcSnapshot::to_bit_map);
+                    let draw_disc_header = |ui: &mut egui::Ui, cfg: &mut TriggerConfig| {
+                        ui.label("디스크 교체 조건 (모두 만족·AND):");
+                        if ui.button("+ 조건 추가").clicked() {
+                            let next_bit = (0..protocol::ALL_BITS.len())
+                                .find(|i| !cfg.disc_conditions.iter().any(|c| c.bit_idx == *i))
+                                .unwrap_or(0);
+                            cfg.disc_conditions.push(DiscCondition {
+                                bit_idx: next_bit,
+                                active_on: true,
                             });
-                        cfg.disc_bit_idx = disc_sel;
-
-                        ui.label("  동작:");
-                        ui.add_enabled_ui(cfg.disc_bit_idx.is_some(), |ui| {
-                            let mut active_on = cfg.disc_active_on;
-                            let active_label = if active_on { "ON 일 때" } else { "OFF 일 때" };
-                            egui::ComboBox::from_id_salt(("disc_active", sel_station))
-                                .selected_text(active_label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut active_on, true, "ON 일 때");
-                                    ui.selectable_value(&mut active_on, false, "OFF 일 때");
-                                });
-                            cfg.disc_active_on = active_on;
-                        });
+                        }
+                        if cfg.disc_conditions.is_empty() {
+                            ui.label(
+                                egui::RichText::new("미사용")
+                                    .color(egui::Color32::from_rgb(0x88, 0x88, 0x88)),
+                            );
+                        }
                     };
 
                     if ui.available_width() >= 860.0 {
@@ -1184,7 +1186,7 @@ impl eframe::App for App {
                             draw_end(ui, &mut st_state.trigger_cfg);
                         });
                         ui.horizontal(|ui| {
-                            draw_disc(ui, &mut st_state.trigger_cfg);
+                            draw_disc_header(ui, &mut st_state.trigger_cfg);
                             ui.add_space(24.0);
                             ui.separator();
                             ui.add_space(16.0);
@@ -1206,8 +1208,8 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             draw_end(ui, &mut st_state.trigger_cfg);
                         });
-                        ui.horizontal(|ui| {
-                            draw_disc(ui, &mut st_state.trigger_cfg);
+                        ui.horizontal_wrapped(|ui| {
+                            draw_disc_header(ui, &mut st_state.trigger_cfg);
                         });
                         ui.horizontal(|ui| {
                             ui.checkbox(
@@ -1221,6 +1223,113 @@ impl eframe::App for App {
                                 }
                             }
                         });
+                    }
+
+                    if !st_state.trigger_cfg.disc_conditions.is_empty() {
+                        ui.add_space(2.0);
+                        let mut remove_idx: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt(("disc_conds_scroll", sel_station))
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, cond) in
+                                        st_state.trigger_cfg.disc_conditions.iter_mut().enumerate()
+                                    {
+                                        if idx > 0 {
+                                            ui.label(
+                                                egui::RichText::new("AND")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(0xB7, 0x1C, 0x1C)),
+                                            );
+                                        }
+                                        let matched =
+                                            live_bits.as_ref().map(|b| cond.matches(b));
+                                        let chip_border = match matched {
+                                            Some(true) => egui::Color32::from_rgb(0x27, 0xAE, 0x60),
+                                            Some(false) => egui::Color32::from_rgb(0xC0, 0xC0, 0xC0),
+                                            None => egui::Color32::from_rgb(0xD0, 0xD0, 0xD0),
+                                        };
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgb(0xF8, 0xF8, 0xF8))
+                                            .stroke(egui::Stroke::new(1.0_f32, chip_border))
+                                            .rounding(4.0)
+                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let (dot, dot_color) = match matched {
+                                                        Some(true) => (
+                                                            "●",
+                                                            egui::Color32::from_rgb(0x27, 0xAE, 0x60),
+                                                        ),
+                                                        Some(false) => (
+                                                            "○",
+                                                            egui::Color32::from_rgb(0x88, 0x88, 0x88),
+                                                        ),
+                                                        None => (
+                                                            "○",
+                                                            egui::Color32::from_rgb(0xAA, 0xAA, 0xAA),
+                                                        ),
+                                                    };
+                                                    ui.colored_label(dot_color, dot);
+
+                                                    let bit_label = cond.bit_name().unwrap_or("?");
+                                                    egui::ComboBox::from_id_salt((
+                                                        "disc_cond_bit",
+                                                        sel_station,
+                                                        idx,
+                                                    ))
+                                                    .selected_text(bit_label)
+                                                    .width(56.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for (i, name) in
+                                                            protocol::ALL_BITS.iter().enumerate()
+                                                        {
+                                                            ui.selectable_value(
+                                                                &mut cond.bit_idx,
+                                                                i,
+                                                                *name,
+                                                            );
+                                                        }
+                                                    });
+
+                                                    let active_label = if cond.active_on {
+                                                        "ON"
+                                                    } else {
+                                                        "OFF"
+                                                    };
+                                                    egui::ComboBox::from_id_salt((
+                                                        "disc_cond_active",
+                                                        sel_station,
+                                                        idx,
+                                                    ))
+                                                    .selected_text(active_label)
+                                                    .width(46.0)
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut cond.active_on,
+                                                            true,
+                                                            "ON",
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut cond.active_on,
+                                                            false,
+                                                            "OFF",
+                                                        );
+                                                    });
+
+                                                    if ui.small_button("×").clicked() {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                });
+                                            });
+                                    }
+                                });
+                            });
+                        if let Some(rm) = remove_idx {
+                            st_state.trigger_cfg.disc_conditions.remove(rm);
+                        }
                     }
                 });
                 if st_state.trigger_cfg != prev_trigger {
@@ -1251,15 +1360,20 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 4: 절단 타이머 ────────────────────────────────────
-            let (phase, elapsed, disc_replace, disc_bit_name) = match self.stations.get(&sel_station)
+            let (phase, elapsed, disc_replace, disc_summary) = match self.stations.get(&sel_station)
             {
                 Some(s) => (
                     s.engine.phase(),
                     s.engine.display_elapsed_secs(),
                     s.disc_replace_active,
-                    s.trigger_cfg.disc_bit_name(),
+                    s.trigger_cfg.disc_conditions_summary(),
                 ),
-                None => (cutting_timer::timer::TimerPhase::Idle, 0.0, false, None),
+                None => (
+                    cutting_timer::timer::TimerPhase::Idle,
+                    0.0,
+                    false,
+                    String::new(),
+                ),
             };
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1269,9 +1383,10 @@ impl eframe::App for App {
 
                 ui.vertical_centered(|ui| {
                     let (phase_label, phase_color, main_text, main_color) = if disc_replace {
-                        let sensor_info = match disc_bit_name {
-                            Some(name) => format!("디스크 교체 필요 ({})", name),
-                            None => "디스크 교체 필요".to_string(),
+                        let sensor_info = if disc_summary.is_empty() {
+                            "디스크 교체 필요".to_string()
+                        } else {
+                            format!("디스크 교체 필요 ({})", disc_summary)
                         };
                         let label = if is_multi {
                             format!("[국번 {:02}] {}", sel_station, sensor_info)
