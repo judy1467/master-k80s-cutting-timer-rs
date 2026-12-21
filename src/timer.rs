@@ -85,18 +85,20 @@ pub struct CutRecord {
 }
 
 // ---------------------------------------------------------------------------
-// DiscCondition
+// SignalCondition
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscCondition {
+pub struct SignalCondition {
     /// Contact index in `crate::protocol::ALL_BITS`.
     pub bit_idx: usize,
     /// `true` when this condition matches while the contact is ON.
     pub active_on: bool,
 }
 
-impl DiscCondition {
+pub type DiscCondition = SignalCondition;
+
+impl SignalCondition {
     pub fn bit_name(&self) -> Option<&'static str> {
         crate::protocol::ALL_BITS.get(self.bit_idx).copied()
     }
@@ -129,6 +131,9 @@ pub struct TriggerConfig {
     /// All conditions must match (logical AND) to trigger "디스크 교체".
     /// Empty means disabled.
     pub disc_conditions: Vec<DiscCondition>,
+    /// All conditions must match (logical AND) to signal "소재 전량 절단 완료".
+    /// Empty means disabled.
+    pub complete_conditions: Vec<SignalCondition>,
 }
 
 impl Default for TriggerConfig {
@@ -140,28 +145,48 @@ impl Default for TriggerConfig {
             end_bit_idx: 32,
             end_edge: TriggerEdge::OnFalling,
             disc_conditions: Vec::new(),
+            complete_conditions: Vec::new(),
         }
     }
 }
 
 impl TriggerConfig {
-    pub fn is_disc_replace(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
-        if self.disc_conditions.is_empty() {
+    fn eval_conditions(
+        conditions: &[SignalCondition],
+        snapshot: Option<&crate::protocol::PlcSnapshot>,
+    ) -> bool {
+        if conditions.is_empty() {
             return false;
         }
         let Some(snap) = snapshot else {
             return false;
         };
         let bit_map = snap.to_bit_map();
-        self.disc_conditions.iter().all(|c| c.matches(&bit_map))
+        conditions.iter().all(|c| c.matches(&bit_map))
+    }
+
+    fn summarize_conditions(conditions: &[SignalCondition]) -> String {
+        conditions
+            .iter()
+            .map(SignalCondition::format_label)
+            .collect::<Vec<_>>()
+            .join(" & ")
+    }
+
+    pub fn is_disc_replace(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
+        Self::eval_conditions(&self.disc_conditions, snapshot)
     }
 
     pub fn disc_conditions_summary(&self) -> String {
-        self.disc_conditions
-            .iter()
-            .map(DiscCondition::format_label)
-            .collect::<Vec<_>>()
-            .join(" & ")
+        Self::summarize_conditions(&self.disc_conditions)
+    }
+
+    pub fn is_cut_complete(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
+        Self::eval_conditions(&self.complete_conditions, snapshot)
+    }
+
+    pub fn complete_conditions_summary(&self) -> String {
+        Self::summarize_conditions(&self.complete_conditions)
     }
 }
 
@@ -700,5 +725,73 @@ mod tests {
         assert!(is_short_cut(59.99));
         assert!(!is_short_cut(60.0));
         assert!(!is_short_cut(75.5));
+    }
+
+    #[test]
+    fn cut_complete_conditions() {
+        let mut cfg = TriggerConfig::default();
+        let snap_none = crate::protocol::PlcSnapshot {
+            p0: 0,
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_p5_only = crate::protocol::PlcSnapshot {
+            p0: 1 << 5,
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_p5_p6 = crate::protocol::PlcSnapshot {
+            p0: (1 << 5) | (1 << 6),
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+        let snap_p5_p6_p7 = crate::protocol::PlcSnapshot {
+            p0: (1 << 5) | (1 << 6) | (1 << 7),
+            p1: 0,
+            p4: 0,
+            d1: 0,
+        };
+
+        // Disabled by default (empty condition list)
+        assert!(!cfg.is_cut_complete(Some(&snap_p5_p6)));
+        assert!(!cfg.is_cut_complete(None));
+        assert_eq!(cfg.complete_conditions_summary(), "");
+
+        // Single condition: P005=ON
+        cfg.complete_conditions.push(SignalCondition {
+            bit_idx: 5,
+            active_on: true,
+        });
+        assert!(!cfg.is_cut_complete(None));
+        assert!(cfg.is_cut_complete(Some(&snap_p5_only)));
+        assert!(!cfg.is_cut_complete(Some(&snap_none)));
+        assert_eq!(cfg.complete_conditions_summary(), "P005=ON");
+
+        // Two AND conditions: P005=ON & P006=ON
+        cfg.complete_conditions.push(SignalCondition {
+            bit_idx: 6,
+            active_on: true,
+        });
+        assert!(!cfg.is_cut_complete(Some(&snap_p5_only)));
+        assert!(cfg.is_cut_complete(Some(&snap_p5_p6)));
+        assert_eq!(
+            cfg.complete_conditions_summary(),
+            "P005=ON & P006=ON"
+        );
+
+        // Three AND conditions including active-low: P005=ON & P006=ON & P007=OFF
+        cfg.complete_conditions.push(SignalCondition {
+            bit_idx: 7,
+            active_on: false,
+        });
+        assert!(cfg.is_cut_complete(Some(&snap_p5_p6)));
+        assert!(!cfg.is_cut_complete(Some(&snap_p5_p6_p7)));
+        assert_eq!(
+            cfg.complete_conditions_summary(),
+            "P005=ON & P006=ON & P007=OFF"
+        );
     }
 }

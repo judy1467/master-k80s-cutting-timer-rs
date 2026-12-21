@@ -1,6 +1,6 @@
 [package]
 name = "cutting_timer"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "MASTER-K80S PLC (USR-W610) cutting time monitor & mock PLC simulator in Rust"
 default-run = "cutting_timer"
