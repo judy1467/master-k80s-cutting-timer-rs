@@ -736,55 +736,120 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            let panel_w = ui.available_width();
+            let panel_h = ui.available_height();
+            let scale = ((panel_w / 1120.0).min(panel_h / 740.0)).clamp(1.0, 1.8);
+
             // ── Section 1: USR-W610 / PLC 통신 설정 ─────────────────────
+            let mut toggle_monitoring = false;
+            let mut toggle_dashboard = false;
+            let mut toggle_fullscreen = false;
+            let btn_label = if self.monitoring { "중지" } else { "모니터링 시작" };
+            let dash_label = if self.dashboard { "상세 화면" } else { "전체 현황판" };
+            let fs_label = if self.fullscreen {
+                "전체화면 해제(F11)"
+            } else {
+                "전체화면(F11)"
+            };
+
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!self.monitoring, |ui| {
-                        ui.label("IP:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.host)
-                                .desired_width(120.0),
-                        );
-                        ui.label("Port:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.port_str)
-                                .desired_width(60.0),
-                        );
-                        ui.label("국번(예:0, 0-9):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.station_str)
-                                .desired_width(72.0),
-                        );
-                        ui.label("주기(ms):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.poll_ms_str)
-                                .desired_width(50.0),
+                ui.set_min_width(ui.available_width());
+                let row_w = ui.available_width();
+                if row_w >= 1060.0 {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!self.monitoring, |ui| {
+                            ui.label("IP:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.host)
+                                    .desired_width(120.0),
+                            );
+                            ui.label("Port:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.port_str)
+                                    .desired_width(60.0),
+                            );
+                            ui.label("국번(예:0, 0-9):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.station_str)
+                                    .desired_width(72.0),
+                            );
+                            ui.label("주기(ms):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.poll_ms_str)
+                                    .desired_width(50.0),
+                            );
+                        });
+                        if ui.button(btn_label).clicked() {
+                            toggle_monitoring = true;
+                        }
+                        ui.colored_label(self.status_color, &self.status_text);
+
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button(fs_label).clicked() {
+                                    toggle_fullscreen = true;
+                                }
+                                if ui.button(dash_label).clicked() {
+                                    toggle_dashboard = true;
+                                }
+                                ui.separator();
+                            },
                         );
                     });
-
-                    let btn_label = if self.monitoring { "중지" } else { "모니터링 시작" };
-                    if ui.button(btn_label).clicked() {
-                        if self.monitoring {
-                            self.stop_monitoring();
-                        } else {
-                            self.start_monitoring(ctx);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!self.monitoring, |ui| {
+                            ui.label("IP:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.host)
+                                    .desired_width(120.0),
+                            );
+                            ui.label("Port:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.port_str)
+                                    .desired_width(60.0),
+                            );
+                            ui.label("국번(예:0, 0-9):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.station_str)
+                                    .desired_width(72.0),
+                            );
+                            ui.label("주기(ms):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.poll_ms_str)
+                                    .desired_width(50.0),
+                            );
+                        });
+                        if ui.button(btn_label).clicked() {
+                            toggle_monitoring = true;
                         }
-                    }
-
-                    ui.colored_label(self.status_color, &self.status_text);
-
-                    ui.separator();
-                    let dash_label = if self.dashboard { "상세 화면" } else { "전체 현황판" };
-                    if ui.button(dash_label).clicked() {
-                        self.dashboard = !self.dashboard;
-                    }
-                    let fs_label = if self.fullscreen { "전체화면 해제(F11)" } else { "전체화면(F11)" };
-                    if ui.button(fs_label).clicked() {
-                        let on = !self.fullscreen;
-                        self.set_fullscreen(ctx, on);
-                    }
-                });
+                        ui.colored_label(self.status_color, &self.status_text);
+                        ui.separator();
+                        if ui.button(dash_label).clicked() {
+                            toggle_dashboard = true;
+                        }
+                        if ui.button(fs_label).clicked() {
+                            toggle_fullscreen = true;
+                        }
+                    });
+                }
             });
+
+            if toggle_monitoring {
+                if self.monitoring {
+                    self.stop_monitoring();
+                } else {
+                    self.start_monitoring(ctx);
+                }
+            }
+            if toggle_dashboard {
+                self.dashboard = !self.dashboard;
+            }
+            if toggle_fullscreen {
+                let on = !self.fullscreen;
+                self.set_fullscreen(ctx, on);
+            }
 
             if self.dashboard {
                 ui.add_space(6.0);
@@ -796,6 +861,7 @@ impl eframe::App for App {
             if self.is_multi_station() {
                 ui.add_space(4.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label("표시 국번:");
                         let station_ids: Vec<(u8, StationLinkState, u64)> = self
@@ -848,6 +914,7 @@ impl eframe::App for App {
                 None => (None, None),
             };
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let io_title = if is_multi {
                     format!("실시간 PLC 입출력 모니터 [국번 {:02}] (공장에서 접점 확인용)", sel_station)
                 } else {
@@ -856,80 +923,65 @@ impl eframe::App for App {
                 ui.label(io_title);
                 ui.add_space(4.0);
 
-                // Row 1: P000~P00F
-                ui.horizontal(|ui| {
-                    ui.label("입력 (P000~P00F):");
-                    for i in 0..16u32 {
-                        let on = snap.is_some_and(|s| (s.p0 >> i) & 1 == 1);
-                        let label = format!("{:02X}", i);
-                        let bg = if on {
-                            egui::Color32::from_rgb(0x2E, 0xCC, 0x71)
-                        } else {
-                            egui::Color32::from_rgb(0xE0, 0xE0, 0xE0)
-                        };
-                        let fg = if on {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::from_rgb(0x33, 0x33, 0x33)
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(&label).color(fg),
-                        )
-                        .fill(bg)
-                        .min_size(egui::vec2(32.0, 22.0));
-                        ui.add(btn);
-                    }
-                });
+                let row_w = ui.available_width();
+                let label_w = (128.0 * scale.min(1.25)).round();
+                let item_gap = ui.spacing().item_spacing.x;
+                let cell_w = ((row_w - label_w - item_gap * 16.0) / 16.0).max(32.0);
+                let cell_h = (cell_w * 0.48).clamp(24.0, 38.0);
+                let cell_font = (cell_h * 0.50).clamp(12.0, 18.0);
 
-                // Row 2: P010~P01F
-                ui.horizontal(|ui| {
-                    ui.label("입력 (P010~P01F):");
-                    for i in 0..16u32 {
-                        let on = snap.is_some_and(|s| (s.p1 >> i) & 1 == 1);
-                        let label = format!("{:02X}", 0x10 + i);
-                        let bg = if on {
-                            egui::Color32::from_rgb(0x2E, 0xCC, 0x71)
-                        } else {
-                            egui::Color32::from_rgb(0xE0, 0xE0, 0xE0)
-                        };
-                        let fg = if on {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::from_rgb(0x33, 0x33, 0x33)
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(&label).color(fg),
-                        )
-                        .fill(bg)
-                        .min_size(egui::vec2(32.0, 22.0));
-                        ui.add(btn);
-                    }
-                });
+                let rows = [
+                    (
+                        "입력 (P000~P00F):",
+                        snap.map(|s| s.p0),
+                        0x00u32,
+                        egui::Color32::from_rgb(0x2E, 0xCC, 0x71),
+                    ),
+                    (
+                        "입력 (P010~P01F):",
+                        snap.map(|s| s.p1),
+                        0x10u32,
+                        egui::Color32::from_rgb(0x2E, 0xCC, 0x71),
+                    ),
+                    (
+                        "출력 (P040~P04F):",
+                        snap.map(|s| s.p4),
+                        0x40u32,
+                        egui::Color32::from_rgb(0xFF, 0x8C, 0x00),
+                    ),
+                ];
 
-                // Row 3: P040~P04F
-                ui.horizontal(|ui| {
-                    ui.label("출력 (P040~P04F):");
-                    for i in 0..16u32 {
-                        let on = snap.is_some_and(|s| (s.p4 >> i) & 1 == 1);
-                        let label = format!("{:02X}", 0x40 + i);
-                        let bg = if on {
-                            egui::Color32::from_rgb(0xFF, 0x8C, 0x00)
-                        } else {
-                            egui::Color32::from_rgb(0xE0, 0xE0, 0xE0)
-                        };
-                        let fg = if on {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::from_rgb(0x33, 0x33, 0x33)
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(&label).color(fg),
-                        )
-                        .fill(bg)
-                        .min_size(egui::vec2(32.0, 22.0));
-                        ui.add(btn);
-                    }
-                });
+                for (row_label, word_opt, base, on_color) in rows {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_w, cell_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(row_label);
+                            },
+                        );
+                        for i in 0..16u32 {
+                            let on = word_opt.is_some_and(|w| (w >> i) & 1 == 1);
+                            let label = format!("{:02X}", base + i);
+                            let bg = if on {
+                                on_color
+                            } else {
+                                egui::Color32::from_rgb(0xE0, 0xE0, 0xE0)
+                            };
+                            let fg = if on {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(0x33, 0x33, 0x33)
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(&label).color(fg).size(cell_font),
+                            )
+                            .fill(bg)
+                            .min_size(egui::vec2(cell_w, cell_h));
+                            ui.add(btn);
+                        }
+                    });
+                }
 
                 // Row 4: D0001
                 let d1_label = match d1_value {
@@ -949,6 +1001,7 @@ impl eframe::App for App {
             if let Some(st_state) = self.stations.get_mut(&sel_station) {
                 let prev_trigger = st_state.trigger_cfg.clone();
                 egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let trig_title = if is_multi {
                         format!(
                             "타이머 시작 / 종료 신호 설정 [국번 {:02} 전용] (호기별로 각각 다르게 저장됩니다)",
@@ -960,11 +1013,10 @@ impl eframe::App for App {
                     ui.label(trig_title);
                     ui.add_space(4.0);
 
-                    // Start signal
-                    ui.horizontal(|ui| {
+                    let draw_start = |ui: &mut egui::Ui, cfg: &mut TriggerConfig| {
                         ui.label("절단 시작 신호:");
                         let start_idx =
-                            st_state.trigger_cfg.start_bit_idx.min(protocol::ALL_BITS.len() - 1);
+                            cfg.start_bit_idx.min(protocol::ALL_BITS.len() - 1);
                         let mut sel = start_idx;
                         egui::ComboBox::from_id_salt(("start_bit", sel_station))
                             .selected_text(protocol::ALL_BITS[start_idx])
@@ -973,10 +1025,10 @@ impl eframe::App for App {
                                     ui.selectable_value(&mut sel, i, *name);
                                 }
                             });
-                        st_state.trigger_cfg.start_bit_idx = sel;
+                        cfg.start_bit_idx = sel;
 
                         ui.label("  Edge:");
-                        let mut start_edge = st_state.trigger_cfg.start_edge;
+                        let mut start_edge = cfg.start_edge;
                         egui::ComboBox::from_id_salt(("start_edge", sel_station))
                             .selected_text(start_edge.label())
                             .show_ui(ui, |ui| {
@@ -991,14 +1043,12 @@ impl eframe::App for App {
                                     "OFF 될 때",
                                 );
                             });
-                        st_state.trigger_cfg.start_edge = start_edge;
-                    });
+                        cfg.start_edge = start_edge;
+                    };
 
-                    // End signal
-                    ui.horizontal(|ui| {
+                    let draw_end = |ui: &mut egui::Ui, cfg: &mut TriggerConfig| {
                         ui.label("절단 종료 신호:");
-                        let end_idx =
-                            st_state.trigger_cfg.end_bit_idx.min(protocol::ALL_BITS.len() - 1);
+                        let end_idx = cfg.end_bit_idx.min(protocol::ALL_BITS.len() - 1);
                         let mut sel2 = end_idx;
                         egui::ComboBox::from_id_salt(("end_bit", sel_station))
                             .selected_text(protocol::ALL_BITS[end_idx])
@@ -1007,10 +1057,10 @@ impl eframe::App for App {
                                     ui.selectable_value(&mut sel2, i, *name);
                                 }
                             });
-                        st_state.trigger_cfg.end_bit_idx = sel2;
+                        cfg.end_bit_idx = sel2;
 
                         ui.label("  Edge:");
-                        let mut end_edge = st_state.trigger_cfg.end_edge;
+                        let mut end_edge = cfg.end_edge;
                         egui::ComboBox::from_id_salt(("end_edge", sel_station))
                             .selected_text(end_edge.label())
                             .show_ui(ui, |ui| {
@@ -1025,8 +1075,25 @@ impl eframe::App for App {
                                     "ON 될 때",
                                 );
                             });
-                        st_state.trigger_cfg.end_edge = end_edge;
-                    });
+                        cfg.end_edge = end_edge;
+                    };
+
+                    if ui.available_width() >= 860.0 {
+                        ui.horizontal(|ui| {
+                            draw_start(ui, &mut st_state.trigger_cfg);
+                            ui.add_space(24.0);
+                            ui.separator();
+                            ui.add_space(16.0);
+                            draw_end(ui, &mut st_state.trigger_cfg);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_start(ui, &mut st_state.trigger_cfg);
+                        });
+                        ui.horizontal(|ui| {
+                            draw_end(ui, &mut st_state.trigger_cfg);
+                        });
+                    }
 
                     ui.horizontal(|ui| {
                         ui.checkbox(
@@ -1070,6 +1137,11 @@ impl eframe::App for App {
                 None => (cutting_timer::timer::TimerPhase::Idle, 0.0),
             };
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let btn_scale = scale.min(1.35);
+                let timer_font = (40.0 * scale).clamp(38.0, 72.0);
+                let phase_font = (14.0 * btn_scale).clamp(13.0, 20.0);
+
                 ui.vertical_centered(|ui| {
                     let phase_color = match phase {
                         cutting_timer::timer::TimerPhase::Idle => {
@@ -1087,27 +1159,63 @@ impl eframe::App for App {
                     } else {
                         phase.label().to_string()
                     };
-                    ui.colored_label(phase_color, phase_label);
+                    ui.label(
+                        egui::RichText::new(phase_label)
+                            .color(phase_color)
+                            .size(phase_font),
+                    );
 
                     ui.label(
                         egui::RichText::new(format!("{:.2} 초", elapsed))
-                            .size(38.0)
+                            .size(timer_font)
                             .strong()
                             .color(egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)),
                     );
 
-                    ui.horizontal(|ui| {
-                        if ui.button("수동 START").clicked() {
-                            self.manual_start();
-                        }
-                        ui.add_space(8.0);
-                        if ui.button("수동 END").clicked() {
-                            self.manual_end();
-                        }
-                        ui.add_space(8.0);
-                        if ui.button("초기화").clicked() {
-                            self.reset_timer();
-                        }
+                    let btn_w = (104.0 * btn_scale).round();
+                    let btn_h = (28.0 * btn_scale).round();
+                    let btn_gap = (12.0 * btn_scale).round();
+                    let btn_font = (13.0 * btn_scale).clamp(13.0, 18.0);
+                    let total_btn_w = btn_w * 3.0 + btn_gap * 2.0;
+
+                    ui.add_space(4.0);
+                    ui.allocate_ui(egui::vec2(total_btn_w, btn_h), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = btn_gap;
+                            if ui
+                                .add_sized(
+                                    [btn_w, btn_h],
+                                    egui::Button::new(
+                                        egui::RichText::new("수동 START").size(btn_font),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.manual_start();
+                            }
+                            if ui
+                                .add_sized(
+                                    [btn_w, btn_h],
+                                    egui::Button::new(
+                                        egui::RichText::new("수동 END").size(btn_font),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.manual_end();
+                            }
+                            if ui
+                                .add_sized(
+                                    [btn_w, btn_h],
+                                    egui::Button::new(
+                                        egui::RichText::new("초기화").size(btn_font),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.reset_timer();
+                            }
+                        });
                     });
                 });
             });
@@ -1115,7 +1223,14 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 5: 절단 시간 기록 ──────────────────────────────────
+            let rem_for_5_and_6 = ui.available_height();
+            let table_height = ((rem_for_5_and_6 - 128.0) * 0.58).max(110.0);
+            let table_scale = scale.min(1.25);
+            let row_h = (24.0 * table_scale).round();
+            let table_font = (13.0 * table_scale).clamp(12.5, 17.0);
+
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let cut_count = self
                     .stations
                     .get(&sel_station)
@@ -1135,59 +1250,86 @@ impl eframe::App for App {
                 ui.label(hist_title);
                 ui.add_space(4.0);
 
+                // Proportional column widths matching the available panel width
+                let col_total = (ui.available_width() - 52.0).max(500.0);
+                let col_count = (col_total * 0.12).max(70.0);
+                let col_start = (col_total * 0.34).max(160.0);
+                let col_end = (col_total * 0.34).max(160.0);
+                let col_dur = (col_total * 0.20).max(100.0);
+
                 // Fixed table header (outside ScrollArea::show_rows so virtual row offsets stay exact)
                 ui.horizontal(|ui| {
                     ui.add_sized(
-                        [80.0, 22.0],
-                        egui::Label::new(egui::RichText::new("회차").strong()),
+                        [col_count, row_h],
+                        egui::Label::new(
+                            egui::RichText::new("회차").strong().size(table_font),
+                        ),
                     );
                     ui.add_sized(
-                        [160.0, 22.0],
-                        egui::Label::new(egui::RichText::new("시작 시각").strong()),
+                        [col_start, row_h],
+                        egui::Label::new(
+                            egui::RichText::new("시작 시각").strong().size(table_font),
+                        ),
                     );
                     ui.add_sized(
-                        [160.0, 22.0],
-                        egui::Label::new(egui::RichText::new("종료 시각").strong()),
+                        [col_end, row_h],
+                        egui::Label::new(
+                            egui::RichText::new("종료 시각").strong().size(table_font),
+                        ),
                     );
                     ui.add_sized(
-                        [100.0, 22.0],
-                        egui::Label::new(egui::RichText::new("절단 시간").strong()),
+                        [col_dur, row_h],
+                        egui::Label::new(
+                            egui::RichText::new("절단 시간").strong().size(table_font),
+                        ),
                     );
                 });
                 ui.separator();
 
-                let table_height = 152.0;
                 if let Some(st) = self.stations.get(&sel_station) {
                     let history = st.engine.history();
                     egui::ScrollArea::vertical()
                         .id_salt(("history_scroll", sel_station))
                         .max_height(table_height)
+                        .auto_shrink([false, false])
                         .show_rows(
                             ui,
-                            24.0,
+                            row_h,
                             history.len(),
                             |ui, row_range| {
                                 for idx in row_range {
                                     let row = &history[idx];
                                     ui.horizontal(|ui| {
                                         ui.add_sized(
-                                            [80.0, 22.0],
-                                            egui::Label::new(format!("{}", row.count)),
+                                            [col_count, row_h - 2.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("{}", row.count))
+                                                    .size(table_font),
+                                            ),
                                         );
                                         ui.add_sized(
-                                            [160.0, 22.0],
-                                            egui::Label::new(&row.start_wall),
+                                            [col_start, row_h - 2.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&row.start_wall)
+                                                    .size(table_font),
+                                            ),
                                         );
                                         ui.add_sized(
-                                            [160.0, 22.0],
-                                            egui::Label::new(&row.end_wall),
+                                            [col_end, row_h - 2.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&row.end_wall)
+                                                    .size(table_font),
+                                            ),
                                         );
                                         ui.add_sized(
-                                            [100.0, 22.0],
-                                            egui::Label::new(format!(
-                                                "{:.2} 초",
-                                                row.elapsed_secs
-                                            )),
+                                            [col_dur, row_h - 2.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{:.2} 초",
+                                                    row.elapsed_secs
+                                                ))
+                                                .size(table_font),
+                                            ),
                                         );
                                     });
                                 }
@@ -1199,7 +1341,12 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 6: 통신 로그 ───────────────────────────────────────
+            let sec6_avail = ui.available_height();
+            let log_height = (sec6_avail - 46.0).max(96.0);
+            let log_font = (12.0 * scale.min(1.25)).clamp(12.0, 15.0);
+
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label("통신 로그");
                 ui.add_space(4.0);
 
@@ -1212,14 +1359,16 @@ impl eframe::App for App {
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("comm_log_scroll")
-                    .max_height(120.0)
+                    .max_height(log_height)
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&log_text)
                                     .monospace()
-                                    .size(12.0),
+                                    .size(log_font),
                             )
                             .wrap(),
                         );
@@ -1303,8 +1452,8 @@ fn main() -> eframe::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("MASTER-K80S 절단 시간 측정기 (USR-W610)")
-        .with_inner_size([780.0, 760.0])
-        .with_min_inner_size([720.0, 660.0])
+        .with_inner_size([1160.0, 780.0])
+        .with_min_inner_size([860.0, 660.0])
         .with_resizable(true);
 
     let native_options = eframe::NativeOptions {
