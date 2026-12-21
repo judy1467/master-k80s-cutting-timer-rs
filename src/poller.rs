@@ -1,7 +1,7 @@
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -125,10 +125,34 @@ fn interruptible_sleep(stop: &AtomicBool, duration: Duration) {
 
 // ── PollerHandle ─────────────────────────────────────────────────────────────
 
+struct DoneGuard(mpsc::Sender<()>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+fn send_event(
+    tx: &mpsc::Sender<PollerEvent>,
+    on_event: &Option<Arc<dyn Fn() + Send + Sync>>,
+    event: PollerEvent,
+) -> bool {
+    if tx.send(event).is_err() {
+        return false;
+    }
+    if let Some(ref cb) = on_event {
+        cb();
+    }
+    true
+}
+
 pub struct PollerHandle {
     _session_id: u64,
     _active_session: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
+    active_stream: Arc<Mutex<Option<TcpStream>>>,
+    done_rx: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl PollerHandle {
@@ -142,15 +166,20 @@ impl PollerHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let active_clone = Arc::clone(&active_session);
+        let active_stream = Arc::new(Mutex::new(None));
+        let stream_clone = Arc::clone(&active_stream);
+        let (done_tx, done_rx) = mpsc::channel();
 
         thread::Builder::new()
             .name("plc-poller".into())
             .spawn(move || {
+                let _guard = DoneGuard(done_tx);
                 worker_loop(
                     config,
                     session_id,
                     active_clone,
                     stop_clone,
+                    stream_clone,
                     tx,
                     on_event,
                 );
@@ -161,11 +190,23 @@ impl PollerHandle {
             _session_id: session_id,
             _active_session: active_session,
             stop_flag,
+            active_stream,
+            done_rx: Mutex::new(Some(done_rx)),
         }
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active_stream.lock() {
+            if let Some(sock) = guard.take() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+        if let Ok(mut guard) = self.done_rx.lock() {
+            if let Some(rx) = guard.take() {
+                let _ = rx.recv_timeout(Duration::from_millis(80));
+            }
+        }
     }
 }
 
@@ -176,6 +217,7 @@ fn worker_loop(
     session_id: u64,
     active_session: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
+    active_stream: Arc<Mutex<Option<TcpStream>>>,
     tx: mpsc::Sender<PollerEvent>,
     on_event: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
@@ -225,22 +267,33 @@ fn worker_loop(
             Ok(s) => s,
             Err(err) => {
                 let msg = format!("연결 실패 ({}) - 3초 후 재시도", err);
-                let _ = tx.send(PollerEvent::Reconnecting {
-                    session_id,
-                    message: msg,
-                });
-                if let Some(ref cb) = on_event {
-                    cb();
+                if !send_event(
+                    &tx,
+                    &on_event,
+                    PollerEvent::Reconnecting {
+                        session_id,
+                        message: msg,
+                    },
+                ) {
+                    return;
                 }
                 interruptible_sleep(&stop_flag, RECONNECT_DELAY);
                 continue;
             }
         };
 
+        if !is_active() {
+            drop(stream);
+            return;
+        }
+
         // ── Configure stream ─────────────────────────────────────────────
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_nodelay(true);
+        if let Ok(mut guard) = active_stream.lock() {
+            *guard = stream.try_clone().ok();
+        }
 
         let station_label = protocol::format_stations(&config.stations);
         let detail = if config.stations.len() == 1 {
@@ -254,12 +307,16 @@ fn worker_loop(
                 config.stations.len()
             )
         };
-        let _ = tx.send(PollerEvent::Connected {
-            session_id,
-            detail,
-        });
-        if let Some(ref cb) = on_event {
-            cb();
+        if !send_event(
+            &tx,
+            &on_event,
+            PollerEvent::Connected { session_id, detail },
+        ) {
+            if let Ok(mut guard) = active_stream.lock() {
+                *guard = None;
+            }
+            drop(stream);
+            return;
         }
 
         // ── Pre-build requests for all configured stations ───────────────
@@ -275,6 +332,7 @@ fn worker_loop(
 
         // ── Inner sequential round-robin polling loop ────────────────────
         let mut need_drain = false;
+        let mut channel_closed = false;
 
         'poll_cycle: loop {
             if !is_active() {
@@ -312,7 +370,7 @@ fn worker_loop(
                     }
                 }
 
-                // Drain leftover bytes from previous request on the shared socket
+                // Drain leftover bytes from previous request on the shared socket before every write
                 if need_drain {
                     let since = last_bus_activity
                         .map(|t| t.elapsed())
@@ -323,12 +381,19 @@ fn worker_loop(
                             break 'poll_cycle;
                         }
                     }
+                    need_drain = false;
+                }
+                {
                     let _ = stream.set_nonblocking(true);
                     let mut drain_buf = [0u8; 1024];
+                    let mut drained_any = false;
                     loop {
                         match stream.read(&mut drain_buf) {
                             Ok(0) => break,
-                            Ok(_) => continue,
+                            Ok(_) => {
+                                drained_any = true;
+                                continue;
+                            }
                             Err(ref e)
                                 if e.kind() == ErrorKind::WouldBlock
                                     || e.kind() == ErrorKind::TimedOut =>
@@ -341,18 +406,26 @@ fn worker_loop(
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                    need_drain = false;
+                    if drained_any && is_multi {
+                        interruptible_sleep(&stop_flag, RS485_TURNAROUND_DELAY);
+                        if !is_active() {
+                            break 'poll_cycle;
+                        }
+                    }
                 }
 
                 // Write request
                 if stream.write_all(req).is_err() {
                     let msg = format!("통신 끊김 ({}) - 3초 후 자동 재연결", "write 실패");
-                    let _ = tx.send(PollerEvent::Reconnecting {
-                        session_id,
-                        message: msg,
-                    });
-                    if let Some(ref cb) = on_event {
-                        cb();
+                    if !send_event(
+                        &tx,
+                        &on_event,
+                        PollerEvent::Reconnecting {
+                            session_id,
+                            message: msg,
+                        },
+                    ) {
+                        channel_closed = true;
                     }
                     break 'poll_cycle;
                 }
@@ -402,24 +475,30 @@ fn worker_loop(
                     let msg =
                         "통신 끊김 (원격 호스트가 연결을 닫았습니다.) - 3초 후 자동 재연결"
                             .to_string();
-                    let _ = tx.send(PollerEvent::Reconnecting {
-                        session_id,
-                        message: msg,
-                    });
-                    if let Some(ref cb) = on_event {
-                        cb();
+                    if !send_event(
+                        &tx,
+                        &on_event,
+                        PollerEvent::Reconnecting {
+                            session_id,
+                            message: msg,
+                        },
+                    ) {
+                        channel_closed = true;
                     }
                     break 'poll_cycle;
                 }
 
                 if read_err {
                     let msg = format!("통신 끊김 ({}) - 3초 후 자동 재연결", "read 실패");
-                    let _ = tx.send(PollerEvent::Reconnecting {
-                        session_id,
-                        message: msg,
-                    });
-                    if let Some(ref cb) = on_event {
-                        cb();
+                    if !send_event(
+                        &tx,
+                        &on_event,
+                        PollerEvent::Reconnecting {
+                            session_id,
+                            message: msg,
+                        },
+                    ) {
+                        channel_closed = true;
                     }
                     break 'poll_cycle;
                 }
@@ -444,13 +523,17 @@ fn worker_loop(
                             if let Some(snapshot) = protocol::decode_poll_words(&words) {
                                 consecutive_failures[idx] = 0;
                                 next_probe_at[idx] = None;
-                                let _ = tx.send(PollerEvent::Data {
-                                    session_id,
-                                    station: *station,
-                                    snapshot,
-                                });
-                                if let Some(ref cb) = on_event {
-                                    cb();
+                                if !send_event(
+                                    &tx,
+                                    &on_event,
+                                    PollerEvent::Data {
+                                        session_id,
+                                        station: *station,
+                                        snapshot,
+                                    },
+                                ) {
+                                    channel_closed = true;
+                                    break 'poll_cycle;
                                 }
                             } else {
                                 warn_msg = Some("응답 워드 개수 부족".into());
@@ -469,16 +552,27 @@ fn worker_loop(
                         if is_multi {
                             next_probe_at[idx] = Some(Instant::now() + OFFLINE_PROBE_INTERVAL);
                         }
-                        let _ = tx.send(PollerEvent::Warn {
-                            session_id,
-                            station: *station,
-                            message: msg,
-                        });
-                        if let Some(ref cb) = on_event {
-                            cb();
+                        if !send_event(
+                            &tx,
+                            &on_event,
+                            PollerEvent::Warn {
+                                session_id,
+                                station: *station,
+                                message: msg,
+                            },
+                        ) {
+                            channel_closed = true;
+                            break 'poll_cycle;
                         }
                     } else if !is_multi {
-                        // 단일 국번 모드: 일시적 1~2회 유실은 경고 없이 즉시 재시도
+                        // 단일 국번 모드: 일시적 1~2회 유실은 경고 없이 재시도
+                        // (타임아웃이 아닌 즉시 파싱 오류/NAK는 버스 폭주 방지를 위해 짧게 대기)
+                        if !timed_out {
+                            interruptible_sleep(
+                                &stop_flag,
+                                Duration::from_millis(config.poll_ms.min(50)),
+                            );
+                        }
                         continue 'poll_cycle;
                     }
                 }
@@ -495,7 +589,14 @@ fn worker_loop(
 
         // Immediately close the broken TCP socket before waiting RECONNECT_DELAY
         // so embedded serial-to-Wi-Fi servers (USR-W610) release the client slot at once.
+        if let Ok(mut guard) = active_stream.lock() {
+            *guard = None;
+        }
         drop(stream);
+
+        if channel_closed {
+            return;
+        }
 
         // After inner loop: wait before reconnecting
         if is_active() {
@@ -890,7 +991,7 @@ mod tests {
                             saw_st2 = true;
                         }
                     }
-                    PollerEvent::Warn { station, .. } if station == 1 => {
+                    PollerEvent::Warn { station: 1, .. } => {
                         saw_st1_warn = true;
                     }
                     _ => {}
@@ -986,10 +1087,8 @@ mod tests {
                         assert_eq!(snapshot.d1, 20);
                         saw_st1_data = true;
                     }
-                    PollerEvent::Warn { message, .. } => {
-                        if message.contains("국번 불일치") {
-                            saw_mismatch_warn = true;
-                        }
+                    PollerEvent::Warn { message, .. } if message.contains("국번 불일치") => {
+                        saw_mismatch_warn = true;
                     }
                     _ => {}
                 }
@@ -1085,6 +1184,51 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(600),
             "오프라인 국번 백오프 중 가동 국번 폴링이 600ms 미만이어야 함 (실제: {:?})",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn stop_unblocks_active_poller_promptly() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            // Keep socket open without replying so the poller blocks on read()
+            thread::sleep(Duration::from_millis(600));
+        });
+
+        let active = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = mpsc::channel();
+        let handle = PollerHandle::start(
+            PollConfig {
+                host: "127.0.0.1".into(),
+                port,
+                stations: vec![0],
+                poll_ms: 1000,
+            },
+            1,
+            Arc::clone(&active),
+            tx,
+            None,
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(ev, PollerEvent::Connected { .. }));
+
+        // Let the poller enter its blocking read
+        thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        handle.stop();
+        let elapsed = start.elapsed();
+
+        let _ = server.join();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "stop()이 차단된 read()를 즉시 해제하고 120ms 내 종료해야 함 (실제: {:?})",
             elapsed
         );
     }

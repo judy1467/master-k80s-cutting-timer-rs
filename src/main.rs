@@ -115,6 +115,7 @@ struct App {
 
     // comm log
     comm_log: VecDeque<String>,
+    comm_log_text: String,
 
     // csv flush timer
     last_csv_flush: Instant,
@@ -184,6 +185,7 @@ impl App {
             selected_station,
             saved_config,
             comm_log: VecDeque::with_capacity(MAX_COMM_LOG_LINES),
+            comm_log_text: String::new(),
             last_csv_flush: Instant::now(),
             error_msg: None,
             dashboard: false,
@@ -208,10 +210,20 @@ impl App {
 
         if !missing.is_empty() {
             let counts = csv_logger::load_last_cut_counts_with_backup(&self.base_log_path);
+            let last_rows = csv_logger::load_last_rows_with_backup(&self.base_log_path);
             for st in missing {
                 let init_cnt = counts.get(&st).copied().unwrap_or(0);
                 let trig = self.saved_config.trigger_for(st);
-                self.stations.insert(st, StationState::new(st, init_cnt, trig));
+                let mut state = StationState::new(st, init_cnt, trig);
+                if let Some(r) = last_rows.get(&st) {
+                    state.engine.seed_last_record(cutting_timer::timer::CutRecord {
+                        count: r.count,
+                        start_wall: r.start_wall.clone(),
+                        end_wall: r.end_wall.clone(),
+                        elapsed_secs: r.elapsed_secs,
+                    });
+                }
+                self.stations.insert(st, state);
             }
         }
 
@@ -241,7 +253,7 @@ impl App {
         let mut best_cols = 1usize;
         let mut best_score = f32::MAX;
         for cols in 1..=n {
-            let rows = (n + cols - 1) / cols;
+            let rows = n.div_ceil(cols);
             let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
             let ch = (h - gap * (rows as f32 - 1.0)) / rows as f32;
             if cw <= 0.0 || ch <= 0.0 {
@@ -254,7 +266,7 @@ impl App {
             }
         }
         let cols = best_cols;
-        let rows = (n + cols - 1) / cols;
+        let rows = n.div_ceil(cols);
         let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
         let ch = (h - gap * (rows as f32 - 1.0)) / rows as f32;
 
@@ -413,8 +425,21 @@ impl App {
         let line = format!("[{}] {}", now.format("%H:%M:%S"), msg);
         if self.comm_log.len() >= MAX_COMM_LOG_LINES {
             self.comm_log.pop_front();
+            self.comm_log.push_back(line);
+            self.comm_log_text.clear();
+            for (i, entry) in self.comm_log.iter().enumerate() {
+                if i > 0 {
+                    self.comm_log_text.push('\n');
+                }
+                self.comm_log_text.push_str(entry);
+            }
+        } else {
+            if !self.comm_log_text.is_empty() {
+                self.comm_log_text.push('\n');
+            }
+            self.comm_log_text.push_str(&line);
+            self.comm_log.push_back(line);
         }
-        self.comm_log.push_back(line);
     }
 
     fn persist_config(&mut self) {
@@ -613,6 +638,8 @@ impl App {
             match ev {
                 PollerEvent::Connected { detail, .. } => {
                     for st in self.stations.values_mut() {
+                        st.disc_replace_active = false;
+                        st.cut_complete_active = false;
                         st.engine.clear_prev_bits();
                         st.reset_link_warn();
                     }
@@ -730,6 +757,8 @@ impl App {
                     let mut abort_logs = Vec::new();
                     for st in self.stations.values_mut() {
                         st.link = StationLinkState::Waiting;
+                        st.disc_replace_active = false;
+                        st.cut_complete_active = false;
                         if let Some(abort_msg) = st.engine.abort_auto_if_running("통신 끊김") {
                             abort_logs.push(if is_multi {
                                 format!("[국번 {:02}] {}", st.station, abort_msg)
@@ -808,6 +837,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(os_fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = os_fs;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let on = !self.fullscreen;
             self.set_fullscreen(ctx, on);
@@ -1442,25 +1474,34 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             // ── Section 4: 절단 타이머 ────────────────────────────────────
-            let (phase, elapsed, disc_replace, cut_complete, disc_summary, complete_summary) =
-                match self.stations.get(&sel_station) {
-                    Some(s) => (
-                        s.engine.phase(),
-                        s.engine.display_elapsed_secs(),
-                        s.disc_replace_active,
-                        s.cut_complete_active,
-                        s.trigger_cfg.disc_conditions_summary(),
-                        s.trigger_cfg.complete_conditions_summary(),
-                    ),
-                    None => (
-                        cutting_timer::timer::TimerPhase::Idle,
-                        0.0,
-                        false,
-                        false,
-                        String::new(),
-                        String::new(),
-                    ),
-                };
+            let (
+                phase,
+                elapsed,
+                link_state,
+                disc_replace,
+                cut_complete,
+                disc_summary,
+                complete_summary,
+            ) = match self.stations.get(&sel_station) {
+                Some(s) => (
+                    s.engine.phase(),
+                    s.engine.display_elapsed_secs(),
+                    s.link,
+                    s.disc_replace_active,
+                    s.cut_complete_active,
+                    s.trigger_cfg.disc_conditions_summary(),
+                    s.trigger_cfg.complete_conditions_summary(),
+                ),
+                None => (
+                    cutting_timer::timer::TimerPhase::Idle,
+                    0.0,
+                    StationLinkState::Waiting,
+                    false,
+                    false,
+                    String::new(),
+                    String::new(),
+                ),
+            };
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let btn_scale = scale.min(1.35);
@@ -1468,6 +1509,11 @@ impl eframe::App for App {
                 let phase_font = (14.0 * btn_scale).clamp(13.0, 20.0);
 
                 ui.vertical_centered(|ui| {
+                    let warn_suffix = if link_state == StationLinkState::Warn {
+                        " — ⚠ 응답 없음"
+                    } else {
+                        ""
+                    };
                     let (phase_label, phase_color, main_text, main_color) = if disc_replace {
                         let sensor_info = if disc_summary.is_empty() {
                             "디스크 교체 필요".to_string()
@@ -1475,9 +1521,9 @@ impl eframe::App for App {
                             format!("디스크 교체 필요 ({})", disc_summary)
                         };
                         let label = if is_multi {
-                            format!("[국번 {:02}] {}", sel_station, sensor_info)
+                            format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
                         } else {
-                            sensor_info
+                            format!("{}{}", sensor_info, warn_suffix)
                         };
                         (label, SHORT_CUT_COLOR, "디스크 교체".to_string(), SHORT_CUT_COLOR)
                     } else if cut_complete {
@@ -1487,9 +1533,9 @@ impl eframe::App for App {
                             format!("소재 전량 절단 완료 ({})", complete_summary)
                         };
                         let label = if is_multi {
-                            format!("[국번 {:02}] {}", sel_station, sensor_info)
+                            format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
                         } else {
-                            sensor_info
+                            format!("{}{}", sensor_info, warn_suffix)
                         };
                         (
                             label,
@@ -1719,13 +1765,6 @@ impl eframe::App for App {
                 ui.label("통신 로그");
                 ui.add_space(4.0);
 
-                let mut log_text = String::new();
-                for (i, line) in self.comm_log.iter().enumerate() {
-                    if i > 0 {
-                        log_text.push('\n');
-                    }
-                    log_text.push_str(line);
-                }
                 egui::ScrollArea::vertical()
                     .id_salt("comm_log_scroll")
                     .max_height(log_height)
@@ -1735,7 +1774,7 @@ impl eframe::App for App {
                         ui.set_min_width(ui.available_width());
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&log_text)
+                                egui::RichText::new(&self.comm_log_text)
                                     .monospace()
                                     .size(log_font),
                             )

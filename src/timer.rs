@@ -294,6 +294,10 @@ impl CuttingTimerEngine {
     /// dashboard can show the last cut time before a new cut completes.
     pub fn seed_last_record(&mut self, rec: CutRecord) {
         if self.history.is_empty() {
+            if self.phase == TimerPhase::Idle {
+                self.last_elapsed_secs = rec.elapsed_secs;
+                self.phase = TimerPhase::Completed;
+            }
             self.history.push_front(rec);
         }
     }
@@ -347,6 +351,9 @@ impl CuttingTimerEngine {
 
     /// Reset the phase back to Idle.  Does **not** clear history or cut_count.
     pub fn reset(&mut self) {
+        if self.phase == TimerPhase::Running {
+            self.prev_bits = None;
+        }
         self.phase = TimerPhase::Idle;
         self.start_instant = None;
         self.last_elapsed_secs = 0.0;
@@ -372,8 +379,9 @@ impl CuttingTimerEngine {
                             outcome = TriggerOutcome::Started(msg);
                         }
                     }
-                } else {
-                    // Check end edge
+                } else if self.started_by_auto {
+                    // Only auto-started runs are terminated by the PLC end edge;
+                    // manual stopwatch runs end only via stop_manual() / reset().
                     if cfg.end_edge.matches(prev[end_idx], curr_bits[end_idx]) {
                         if let Some((record, msg)) = self.stop_manual() {
                             outcome = TriggerOutcome::Stopped(record, msg);
@@ -793,5 +801,67 @@ mod tests {
             cfg.complete_conditions_summary(),
             "P005=ON & P006=ON & P007=OFF"
         );
+    }
+
+    #[test]
+    fn manual_run_ignores_auto_end_edge() {
+        let mut engine = CuttingTimerEngine::new(0);
+        let cfg = TriggerConfig::default();
+
+        // Seed prev_bits with bit 32 ON
+        engine.process_bits(bits_with(32, true), &cfg);
+        assert!(engine.start_manual().is_some());
+        assert_eq!(engine.phase(), TimerPhase::Running);
+
+        // Falling edge on PLC end bit must NOT stop the manual run
+        let outcome = engine.process_bits(bits_with(32, false), &cfg);
+        assert!(matches!(outcome, TriggerOutcome::None));
+        assert_eq!(engine.phase(), TimerPhase::Running);
+        assert_eq!(engine.cut_count(), 0);
+        assert!(engine.history().is_empty());
+
+        // Manual stop still works normally
+        assert!(engine.stop_manual().is_some());
+        assert_eq!(engine.phase(), TimerPhase::Completed);
+        assert_eq!(engine.cut_count(), 1);
+    }
+
+    #[test]
+    fn reset_while_running_clears_prev_bits() {
+        let mut engine = CuttingTimerEngine::new(0);
+        let cfg = TriggerConfig {
+            auto_enabled: true,
+            start_bit_idx: 32,
+            start_edge: TriggerEdge::OnFalling,
+            end_bit_idx: 32,
+            end_edge: TriggerEdge::OnRising,
+            disc_conditions: Vec::new(),
+            complete_conditions: Vec::new(),
+        };
+
+        // Start manual run while bit 32 is ON, then reset mid-run
+        engine.process_bits(bits_with(32, true), &cfg);
+        engine.start_manual();
+        engine.reset();
+        assert_eq!(engine.phase(), TimerPhase::Idle);
+
+        // Next poll with bit 32 OFF must NOT immediately trigger a falling-edge start
+        let outcome = engine.process_bits(bits_with(32, false), &cfg);
+        assert!(matches!(outcome, TriggerOutcome::None));
+        assert_eq!(engine.phase(), TimerPhase::Idle);
+    }
+
+    #[test]
+    fn seed_last_record_updates_display_elapsed_and_phase() {
+        let mut engine = CuttingTimerEngine::new(5);
+        engine.seed_last_record(CutRecord {
+            count: 5,
+            start_wall: "2026-12-21 10:00:00".into(),
+            end_wall: "2026-12-21 10:01:12".into(),
+            elapsed_secs: 72.34,
+        });
+        assert_eq!(engine.phase(), TimerPhase::Completed);
+        assert!((engine.display_elapsed_secs() - 72.34).abs() < 1e-6);
+        assert_eq!(engine.history().len(), 1);
     }
 }
