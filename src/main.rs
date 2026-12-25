@@ -348,50 +348,88 @@ impl App {
                 } else {
                     format!("소재 전량 절단 완료 ({})", summary)
                 }
-            } else if running {
-                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
-                painter.text(
-                    center_pos,
-                    egui::Align2::CENTER_CENTER,
-                    format!("{:.1} 초", st.engine.display_elapsed_secs()),
-                    egui::FontId::proportional(big),
-                    white,
-                );
-                "측정 중...".to_string()
-            } else if let Some(last) = st.engine.history().front() {
-                let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
-                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
-                let main_label = format!("{:.2} 초", last.elapsed_secs);
-                if cutting_timer::timer::is_short_cut(last.elapsed_secs) {
-                    let galley = painter.layout_no_wrap(
-                        main_label,
-                        egui::FontId::proportional(big),
-                        SHORT_CUT_COLOR,
-                    );
-                    let pad = egui::vec2(big * 0.22, big * 0.08);
-                    let pill = egui::Rect::from_center_size(center_pos, galley.size() + pad * 2.0);
-                    painter.rect_filled(pill, (big * 0.18).clamp(6.0, 28.0), white);
-                    painter.galley(pill.center() - galley.size() * 0.5, galley, SHORT_CUT_COLOR);
+            } else {
+                let big = (ch * 0.36).min(cw * 0.25).clamp(16.0, 340.0);
+                let big_center = egui::pos2(card.center().x, card.top() + ch * 0.42);
+                let pill_pad_y = big * 0.08;
+                let last_cut = st.engine.last_cut();
+
+                if let Some(last) = last_cut {
+                    let main_label = format!("{:.2} 초", last.elapsed_secs);
+                    if cutting_timer::timer::is_short_cut(last.elapsed_secs) {
+                        let galley = painter.layout_no_wrap(
+                            main_label,
+                            egui::FontId::proportional(big),
+                            SHORT_CUT_COLOR,
+                        );
+                        let pad = egui::vec2(big * 0.22, pill_pad_y);
+                        let pill = egui::Rect::from_center_size(
+                            big_center,
+                            galley.size() + pad * 2.0,
+                        );
+                        painter.rect_filled(pill, (big * 0.18).clamp(6.0, 28.0), white);
+                        painter.galley(
+                            pill.center() - galley.size() * 0.5,
+                            galley,
+                            SHORT_CUT_COLOR,
+                        );
+                    } else {
+                        painter.text(
+                            big_center,
+                            egui::Align2::CENTER_CENTER,
+                            main_label,
+                            egui::FontId::proportional(big),
+                            white,
+                        );
+                    }
                 } else {
                     painter.text(
-                        center_pos,
+                        big_center,
                         egui::Align2::CENTER_CENTER,
-                        main_label,
+                        "- 초",
                         egui::FontId::proportional(big),
                         white,
                     );
                 }
-                format!("마지막 절단 종료 {}", end_time)
-            } else {
-                let big = (ch * 0.42).min(cw * 0.28).clamp(16.0, 400.0);
+
+                let (live_label, live_color) =
+                    if let Some(live_secs) = st.engine.current_elapsed_secs() {
+                        (
+                            format!("▶ 실시간 {:.1} 초", live_secs),
+                            egui::Color32::from_rgb(0xFF, 0xF5, 0x9D),
+                        )
+                    } else {
+                        ("실시간 0.0 초".to_string(), soft)
+                    };
+                let live_chars = live_label.chars().count().max(1) as f32;
+                let live_font = (ch * 0.13)
+                    .min((cw * 0.90) / (live_chars * 0.62))
+                    .clamp(11.0, 90.0);
+                let big_bottom = big_center.y + big * 0.5 + pill_pad_y;
+                let live_y = (big_bottom
+                    + (ch * 0.03).clamp(6.0, 28.0)
+                    + live_font * 0.5)
+                    .min(card.bottom() - ch * 0.16 - live_font * 0.5);
                 painter.text(
-                    center_pos,
+                    egui::pos2(card.center().x, live_y),
                     egui::Align2::CENTER_CENTER,
-                    "- 초",
-                    egui::FontId::proportional(big),
-                    white,
+                    live_label,
+                    egui::FontId::proportional(live_font),
+                    live_color,
                 );
-                "절단 기록 없음".to_string()
+
+                match (running, last_cut) {
+                    (true, Some(last)) => {
+                        let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
+                        format!("측정 중... · 직전 종료 {}", end_time)
+                    }
+                    (true, None) => "측정 중... · 이전 절단 기록 없음".to_string(),
+                    (false, Some(last)) => {
+                        let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
+                        format!("직전 절단 종료 {}", end_time)
+                    }
+                    (false, None) => "절단 기록 없음".to_string(),
+                }
             };
             let bottom_text = if st.link == StationLinkState::Warn {
                 format!("⚠ 응답 없음 (마지막 값 표시) — {}", sub_text)
@@ -1476,7 +1514,8 @@ impl eframe::App for App {
             // ── Section 4: 절단 타이머 ────────────────────────────────────
             let (
                 phase,
-                elapsed,
+                last_cut_secs,
+                live_elapsed_secs,
                 link_state,
                 disc_replace,
                 cut_complete,
@@ -1485,7 +1524,8 @@ impl eframe::App for App {
             ) = match self.stations.get(&sel_station) {
                 Some(s) => (
                     s.engine.phase(),
-                    s.engine.display_elapsed_secs(),
+                    s.engine.last_cut_secs(),
+                    s.engine.current_elapsed_secs(),
                     s.link,
                     s.disc_replace_active,
                     s.cut_complete_active,
@@ -1494,7 +1534,8 @@ impl eframe::App for App {
                 ),
                 None => (
                     cutting_timer::timer::TimerPhase::Idle,
-                    0.0,
+                    None,
+                    None,
                     StationLinkState::Waiting,
                     false,
                     false,
@@ -1507,6 +1548,7 @@ impl eframe::App for App {
                 let btn_scale = scale.min(1.35);
                 let timer_font = (40.0 * scale).clamp(38.0, 72.0);
                 let phase_font = (14.0 * btn_scale).clamp(13.0, 20.0);
+                let live_font = (17.0 * btn_scale).clamp(16.0, 26.0);
 
                 ui.vertical_centered(|ui| {
                     let warn_suffix = if link_state == StationLinkState::Warn {
@@ -1514,61 +1556,81 @@ impl eframe::App for App {
                     } else {
                         ""
                     };
-                    let (phase_label, phase_color, main_text, main_color) = if disc_replace {
-                        let sensor_info = if disc_summary.is_empty() {
-                            "디스크 교체 필요".to_string()
+                    let (phase_label, phase_color, main_text, main_color, show_live) =
+                        if disc_replace {
+                            let sensor_info = if disc_summary.is_empty() {
+                                "디스크 교체 필요".to_string()
+                            } else {
+                                format!("디스크 교체 필요 ({})", disc_summary)
+                            };
+                            let label = if is_multi {
+                                format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
+                            } else {
+                                format!("{}{}", sensor_info, warn_suffix)
+                            };
+                            (
+                                label,
+                                SHORT_CUT_COLOR,
+                                "디스크 교체".to_string(),
+                                SHORT_CUT_COLOR,
+                                false,
+                            )
+                        } else if cut_complete {
+                            let sensor_info = if complete_summary.is_empty() {
+                                "소재 전량 절단 완료".to_string()
+                            } else {
+                                format!("소재 전량 절단 완료 ({})", complete_summary)
+                            };
+                            let label = if is_multi {
+                                format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
+                            } else {
+                                format!("{}{}", sensor_info, warn_suffix)
+                            };
+                            (
+                                label,
+                                COMPLETE_ALERT_FG,
+                                "절단 완료".to_string(),
+                                COMPLETE_ALERT_FG,
+                                false,
+                            )
                         } else {
-                            format!("디스크 교체 필요 ({})", disc_summary)
+                            let p_color = match phase {
+                                cutting_timer::timer::TimerPhase::Idle => {
+                                    egui::Color32::from_rgb(0x55, 0x55, 0x55)
+                                }
+                                cutting_timer::timer::TimerPhase::Running => {
+                                    egui::Color32::from_rgb(0x0A, 0x7D, 0x2C)
+                                }
+                                cutting_timer::timer::TimerPhase::Completed => {
+                                    egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
+                                }
+                            };
+                            let p_label = if is_multi {
+                                format!(
+                                    "[국번 {:02}] 직전 절단 시간 · {}{}",
+                                    sel_station,
+                                    phase.label(),
+                                    warn_suffix
+                                )
+                            } else {
+                                format!("직전 절단 시간 · {}{}", phase.label(), warn_suffix)
+                            };
+                            let (m_text, m_color) = match last_cut_secs {
+                                Some(secs) => {
+                                    let c = if cutting_timer::timer::is_short_cut(secs) {
+                                        SHORT_CUT_COLOR
+                                    } else {
+                                        egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)
+                                    };
+                                    (format!("{:.2} 초", secs), c)
+                                }
+                                None => (
+                                    "- 초".to_string(),
+                                    egui::Color32::from_rgb(0x66, 0x66, 0x66),
+                                ),
+                            };
+                            (p_label, p_color, m_text, m_color, true)
                         };
-                        let label = if is_multi {
-                            format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
-                        } else {
-                            format!("{}{}", sensor_info, warn_suffix)
-                        };
-                        (label, SHORT_CUT_COLOR, "디스크 교체".to_string(), SHORT_CUT_COLOR)
-                    } else if cut_complete {
-                        let sensor_info = if complete_summary.is_empty() {
-                            "소재 전량 절단 완료".to_string()
-                        } else {
-                            format!("소재 전량 절단 완료 ({})", complete_summary)
-                        };
-                        let label = if is_multi {
-                            format!("[국번 {:02}] {}{}", sel_station, sensor_info, warn_suffix)
-                        } else {
-                            format!("{}{}", sensor_info, warn_suffix)
-                        };
-                        (
-                            label,
-                            COMPLETE_ALERT_FG,
-                            "절단 완료".to_string(),
-                            COMPLETE_ALERT_FG,
-                        )
-                    } else {
-                        let p_color = match phase {
-                            cutting_timer::timer::TimerPhase::Idle => {
-                                egui::Color32::from_rgb(0x55, 0x55, 0x55)
-                            }
-                            cutting_timer::timer::TimerPhase::Running => {
-                                egui::Color32::from_rgb(0x0A, 0x7D, 0x2C)
-                            }
-                            cutting_timer::timer::TimerPhase::Completed => {
-                                egui::Color32::from_rgb(0x1F, 0x4E, 0x79)
-                            }
-                        };
-                        let p_label = if is_multi {
-                            format!("[국번 {:02}] {}", sel_station, phase.label())
-                        } else {
-                            phase.label().to_string()
-                        };
-                        let m_color = if phase == cutting_timer::timer::TimerPhase::Completed
-                            && cutting_timer::timer::is_short_cut(elapsed)
-                        {
-                            SHORT_CUT_COLOR
-                        } else {
-                            egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)
-                        };
-                        (p_label, p_color, format!("{:.2} 초", elapsed), m_color)
-                    };
 
                     ui.label(
                         egui::RichText::new(phase_label)
@@ -1582,6 +1644,20 @@ impl eframe::App for App {
                             .strong()
                             .color(main_color),
                     );
+
+                    if show_live {
+                        let live_rich = if let Some(live_secs) = live_elapsed_secs {
+                            egui::RichText::new(format!("▶ 실시간 절단: {:.2} 초", live_secs))
+                                .size(live_font)
+                                .strong()
+                                .color(egui::Color32::from_rgb(0x0A, 0x7D, 0x2C))
+                        } else {
+                            egui::RichText::new("실시간 절단: 0.00 초")
+                                .size(live_font)
+                                .color(egui::Color32::from_rgb(0x66, 0x66, 0x66))
+                        };
+                        ui.label(live_rich);
+                    }
 
                     let btn_w = (104.0 * btn_scale).round();
                     let btn_h = (28.0 * btn_scale).round();

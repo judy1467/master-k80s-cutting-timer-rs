@@ -286,6 +286,29 @@ impl CuttingTimerEngine {
         }
     }
 
+    /// Most recent completed cut record (including one seeded from CSV).
+    pub fn last_cut(&self) -> Option<&CutRecord> {
+        self.history.front()
+    }
+
+    /// Duration in seconds of the most recent completed cut, if any.
+    pub fn last_cut_secs(&self) -> Option<f64> {
+        self.history.front().map(|r| r.elapsed_secs)
+    }
+
+    /// Live elapsed seconds while a cut is actively running, or `None` otherwise.
+    pub fn current_elapsed_secs(&self) -> Option<f64> {
+        if self.phase == TimerPhase::Running {
+            Some(
+                self.start_instant
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn history(&self) -> &VecDeque<CutRecord> {
         &self.history
     }
@@ -863,5 +886,39 @@ mod tests {
         assert_eq!(engine.phase(), TimerPhase::Completed);
         assert!((engine.display_elapsed_secs() - 72.34).abs() < 1e-6);
         assert_eq!(engine.history().len(), 1);
+    }
+
+    #[test]
+    fn last_cut_and_current_elapsed_track_independently() {
+        let mut engine = CuttingTimerEngine::new(0);
+        assert_eq!(engine.last_cut_secs(), None);
+        assert_eq!(engine.current_elapsed_secs(), None);
+
+        // Seed previous cut from CSV
+        engine.seed_last_record(CutRecord {
+            count: 1,
+            start_wall: "2026-12-21 10:00:00".into(),
+            end_wall: "2026-12-21 10:01:12".into(),
+            elapsed_secs: 72.34,
+        });
+        assert!((engine.last_cut_secs().unwrap() - 72.34).abs() < 1e-6);
+        assert_eq!(engine.current_elapsed_secs(), None);
+
+        // While a new cut is running, last_cut_secs remains the previous cut
+        // and current_elapsed_secs tracks the live cut.
+        engine.start_manual();
+        assert!((engine.last_cut_secs().unwrap() - 72.34).abs() < 1e-6);
+        assert!(engine.current_elapsed_secs().is_some());
+
+        // Resetting clears live elapsed without losing the previous cut record.
+        engine.reset();
+        assert!((engine.last_cut_secs().unwrap() - 72.34).abs() < 1e-6);
+        assert_eq!(engine.current_elapsed_secs(), None);
+
+        // Completing a new cut updates last_cut_secs and stops live elapsed.
+        engine.start_manual();
+        let (rec, _) = engine.stop_manual().expect("stop_manual should yield a record");
+        assert!((engine.last_cut_secs().unwrap() - rec.elapsed_secs).abs() < 1e-6);
+        assert_eq!(engine.current_elapsed_secs(), None);
     }
 }
