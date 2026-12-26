@@ -22,8 +22,11 @@ use cutting_timer::timer::{
 const MAX_COMM_LOG_LINES: usize = 300;
 const SHORT_CUT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xD3, 0x2F, 0x2F);
 const DISC_ALERT_BG: egui::Color32 = egui::Color32::from_rgb(0xB7, 0x1C, 0x1C);
-const COMPLETE_ALERT_BG: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x14, 0x8C);
-const COMPLETE_ALERT_FG: egui::Color32 = egui::Color32::from_rgb(0x6A, 0x1B, 0x9A);
+const COMPLETE_ALERT_BG: egui::Color32 = egui::Color32::from_rgb(0xFB, 0xC0, 0x2D);
+const COMPLETE_ALERT_TEXT: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x1A, 0x1A);
+const COMPLETE_ALERT_FG: egui::Color32 = egui::Color32::from_rgb(0xB2, 0x6A, 0x00);
+const RUNNING_CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x0D, 0x47, 0xA1);
+const IDLE_CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x42, 0x42, 0x42);
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -285,28 +288,34 @@ impl App {
             } else if cut_complete {
                 COMPLETE_ALERT_BG
             } else if running {
-                egui::Color32::from_rgb(0x0D, 0x47, 0xA1)
+                RUNNING_CARD_BG
             } else {
-                match st.link {
-                    StationLinkState::Ok => egui::Color32::from_rgb(0x1B, 0x5E, 0x20),
-                    StationLinkState::Warn => egui::Color32::from_rgb(0xB2, 0x6A, 0x00),
-                    StationLinkState::Waiting => egui::Color32::from_rgb(0x42, 0x42, 0x42),
-                }
+                IDLE_CARD_BG
             };
             painter.rect_filled(card, 12.0, bg);
 
             let white = egui::Color32::WHITE;
-            let soft = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+            let is_light_bg = !disc_replace && cut_complete;
+            let fg_primary = if is_light_bg {
+                COMPLETE_ALERT_TEXT
+            } else {
+                white
+            };
+            let fg_soft = if is_light_bg {
+                egui::Color32::from_rgba_unmultiplied(0x1A, 0x1A, 0x1A, 200)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+            };
 
-            let pad_x = (cw * 0.05).clamp(10.0, 42.0);
-            let pad_y = (ch * 0.045).clamp(8.0, 36.0);
+            let pad_x = (cw * 0.045).clamp(10.0, 42.0);
+            let pad_y = (ch * 0.035).clamp(8.0, 32.0);
             let inner_w = (cw - pad_x * 2.0).max(20.0);
 
             let fit_font = |text: &str, desired: f32, max_w: f32, min_sz: f32| -> f32 {
                 let g = painter.layout_no_wrap(
                     text.to_string(),
                     egui::FontId::proportional(desired),
-                    white,
+                    fg_primary,
                 );
                 if g.size().x > max_w && g.size().x > 0.0 {
                     (desired * (max_w / g.size().x) * 0.98).clamp(min_sz, desired)
@@ -317,24 +326,22 @@ impl App {
 
             let station_label = format!("국번 {:02}", st.station);
             let count_label = format!("카운트 {}회", st.engine.cut_count());
-            let mut header_font = (ch * 0.11).min(cw * 0.11).clamp(12.0, 72.0);
-            let mut count_font = (ch * 0.075).min(cw * 0.075).clamp(10.0, 48.0);
+            let mut header_font = (ch * 0.135).min(cw * 0.135).clamp(12.0, 88.0);
             let g_left = painter.layout_no_wrap(
                 station_label.clone(),
                 egui::FontId::proportional(header_font),
-                white,
+                fg_primary,
             );
             let g_right = painter.layout_no_wrap(
                 count_label.clone(),
-                egui::FontId::proportional(count_font),
-                soft,
+                egui::FontId::proportional(header_font),
+                fg_primary,
             );
             let min_header_gap = (cw * 0.04).clamp(12.0, 40.0);
             let header_total = g_left.size().x + min_header_gap + g_right.size().x;
             if header_total > inner_w && header_total > 0.0 {
                 let ratio = (inner_w / header_total) * 0.98;
                 header_font = (header_font * ratio).clamp(11.0, header_font);
-                count_font = (count_font * ratio).clamp(10.0, count_font);
             }
 
             painter.text(
@@ -342,15 +349,14 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 station_label,
                 egui::FontId::proportional(header_font),
-                white,
+                fg_primary,
             );
             painter.text(
-                card.right_top()
-                    + egui::vec2(-pad_x, pad_y + (header_font - count_font) * 0.22),
+                card.right_top() + egui::vec2(-pad_x, pad_y),
                 egui::Align2::RIGHT_TOP,
                 count_label,
-                egui::FontId::proportional(count_font),
-                soft,
+                egui::FontId::proportional(header_font),
+                fg_primary,
             );
 
             let last_cut = st.engine.last_cut();
@@ -400,10 +406,10 @@ impl App {
                 egui::Align2::CENTER_BOTTOM,
                 bottom_text,
                 egui::FontId::proportional(bottom_font),
-                soft,
+                fg_soft,
             );
 
-            let center_pos = card.center() + egui::vec2(0.0, ch * 0.02);
+            let center_pos = card.center() + egui::vec2(0.0, ch * 0.03);
             if disc_replace {
                 let desired_alert = (ch * 0.28).min(cw * 0.22).clamp(16.0, 240.0);
                 let disc_font = fit_font("디스크 교체", desired_alert, inner_w, 14.0);
@@ -412,7 +418,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     "디스크 교체",
                     egui::FontId::proportional(disc_font),
-                    white,
+                    fg_primary,
                 );
             } else if cut_complete {
                 let desired_alert = (ch * 0.28).min(cw * 0.22).clamp(16.0, 240.0);
@@ -422,7 +428,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     "절단 완료",
                     egui::FontId::proportional(complete_font),
-                    white,
+                    fg_primary,
                 );
             } else {
                 let (main_label, is_short) = match last_cut {
@@ -452,7 +458,7 @@ impl App {
                     fit_font(&main_label, desired_big, inner_w, 14.0)
                 };
 
-                let big_center = egui::pos2(card.center().x, card.top() + ch * 0.44);
+                let big_center = egui::pos2(card.center().x, card.top() + ch * 0.45);
                 let pill_pad_y = big * 0.06;
                 let main_bottom = if is_short {
                     let galley = painter.layout_no_wrap(
@@ -478,10 +484,10 @@ impl App {
                     let galley = painter.layout_no_wrap(
                         main_label,
                         egui::FontId::proportional(big),
-                        white,
+                        fg_primary,
                     );
                     let g_size = galley.size();
-                    painter.galley(big_center - g_size * 0.5, galley, white);
+                    painter.galley(big_center - g_size * 0.5, galley, fg_primary);
                     big_center.y + g_size.y * 0.5
                 };
 
@@ -492,7 +498,7 @@ impl App {
                             egui::Color32::from_rgb(0xFF, 0xF5, 0x9D),
                         )
                     } else {
-                        ("실시간 0.0 초".to_string(), soft)
+                        ("실시간 0.0 초".to_string(), fg_soft)
                     };
                 let desired_live = (big * 0.42).min(ch * 0.10).clamp(11.0, 68.0);
                 let live_font = fit_font(&live_label, desired_live, inner_w, 10.0);
@@ -1178,7 +1184,7 @@ impl eframe::App for App {
                                     "✓",
                                     " [완료]",
                                     COMPLETE_ALERT_BG,
-                                    egui::Color32::WHITE,
+                                    COMPLETE_ALERT_TEXT,
                                 )
                             } else {
                                 let (d, c) = match link {
