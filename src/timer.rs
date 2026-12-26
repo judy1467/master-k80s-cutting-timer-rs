@@ -155,18 +155,18 @@ impl Default for TriggerConfig {
 }
 
 impl TriggerConfig {
+    fn eval_conditions_bits(conditions: &[SignalCondition], bit_map: &[bool; 48]) -> bool {
+        !conditions.is_empty() && conditions.iter().all(|c| c.matches(bit_map))
+    }
+
     fn eval_conditions(
         conditions: &[SignalCondition],
         snapshot: Option<&crate::protocol::PlcSnapshot>,
     ) -> bool {
-        if conditions.is_empty() {
-            return false;
-        }
         let Some(snap) = snapshot else {
             return false;
         };
-        let bit_map = snap.to_bit_map();
-        conditions.iter().all(|c| c.matches(&bit_map))
+        Self::eval_conditions_bits(conditions, &snap.to_bit_map())
     }
 
     fn summarize_conditions(conditions: &[SignalCondition]) -> String {
@@ -179,6 +179,10 @@ impl TriggerConfig {
 
     pub fn is_disc_replace(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
         Self::eval_conditions(&self.disc_conditions, snapshot)
+    }
+
+    pub fn is_disc_replace_bits(&self, bit_map: &[bool; 48]) -> bool {
+        Self::eval_conditions_bits(&self.disc_conditions, bit_map)
     }
 
     pub fn disc_conditions_summary(&self) -> String {
@@ -353,8 +357,7 @@ impl CuttingTimerEngine {
         self.start_internal(false)
     }
 
-    /// Stop the timer manually.  Returns `None` when not running.
-    pub fn stop_manual(&mut self) -> Option<(CutRecord, String)> {
+    fn stop_internal(&mut self, increment_count: bool) -> Option<(CutRecord, String)> {
         if self.phase != TimerPhase::Running {
             return None;
         }
@@ -364,7 +367,9 @@ impl CuttingTimerEngine {
             .unwrap_or(0.0);
         let end_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-        self.cut_count += 1;
+        if increment_count {
+            self.cut_count += 1;
+        }
         self.last_elapsed_secs = elapsed;
         self.phase = TimerPhase::Completed;
         self.started_by_auto = false;
@@ -381,7 +386,20 @@ impl CuttingTimerEngine {
             self.history.truncate(MAX_HISTORY_ROWS);
         }
 
-        Some((record, format!("■ 타이머 종료: {:.2} 초", elapsed)))
+        let msg = if increment_count {
+            format!("■ 타이머 종료: {:.2} 초", elapsed)
+        } else {
+            format!(
+                "■ 타이머 종료: {:.2} 초 (디스크 교체 동시 감지 — 카운트 {} 유지)",
+                elapsed, self.cut_count
+            )
+        };
+        Some((record, msg))
+    }
+
+    /// Stop the timer manually.  Returns `None` when not running.
+    pub fn stop_manual(&mut self) -> Option<(CutRecord, String)> {
+        self.stop_internal(true)
     }
 
     /// Reset the phase back to Idle.  Does **not** clear history or cut_count.
@@ -427,7 +445,8 @@ impl CuttingTimerEngine {
                     // Only auto-started runs are terminated by the PLC end edge;
                     // manual stopwatch runs end only via stop_manual() / reset().
                     if cfg.end_edge.matches(prev[end_idx], curr_bits[end_idx]) {
-                        if let Some((record, msg)) = self.stop_manual() {
+                        let disc_active = cfg.is_disc_replace_bits(&curr_bits);
+                        if let Some((record, msg)) = self.stop_internal(!disc_active) {
                             outcome = TriggerOutcome::Stopped(record, msg);
                         }
                     }
@@ -989,5 +1008,123 @@ mod tests {
         let (rec, _) = engine.stop_manual().expect("stop_manual should record");
         assert_eq!(rec.count, 1);
         assert_eq!(engine.cut_count(), 1);
+    }
+
+    #[test]
+    fn cut_end_with_disc_replace_records_time_without_incrementing_count() {
+        let mut engine = CuttingTimerEngine::new(5);
+        // Start on P040 rising, end on P040 falling; disc replace when P005=ON & P040=OFF
+        let cfg = TriggerConfig {
+            auto_enabled: true,
+            start_bit_idx: 32, // P040
+            start_edge: TriggerEdge::OnRising,
+            end_bit_idx: 32, // P040
+            end_edge: TriggerEdge::OnFalling,
+            disc_conditions: vec![
+                SignalCondition {
+                    bit_idx: 5, // P005
+                    active_on: true,
+                },
+                SignalCondition {
+                    bit_idx: 32, // P040
+                    active_on: false,
+                },
+            ],
+            complete_conditions: Vec::new(),
+            counter_reset_conditions: Vec::new(),
+        };
+
+        // Seed prev_bits: all OFF
+        assert!(matches!(
+            engine.process_bits([false; 48], &cfg),
+            TriggerOutcome::None
+        ));
+
+        // Cut starts: P040 rises
+        assert!(matches!(
+            engine.process_bits(bits_with(32, true), &cfg),
+            TriggerOutcome::Started(_)
+        ));
+        assert_eq!(engine.phase(), TimerPhase::Running);
+
+        // Disc sensor trips while still cutting (P005=ON, P040=ON)
+        let mut mid = bits_with(32, true);
+        mid[5] = true;
+        assert!(matches!(
+            engine.process_bits(mid, &cfg),
+            TriggerOutcome::None
+        ));
+
+        // Cut ends together with disc replace (P005=ON, P040=OFF):
+        // elapsed time is recorded, but count must remain 5.
+        let end_with_disc = bits_with(5, true);
+        match engine.process_bits(end_with_disc, &cfg) {
+            TriggerOutcome::Stopped(rec, msg) => {
+                assert_eq!(rec.count, 5);
+                assert!(msg.contains("디스크 교체"));
+                assert!(msg.contains("카운트 5 유지"));
+            }
+            _ => panic!("expected Stopped outcome when cut ends with disc replace"),
+        }
+        assert_eq!(engine.cut_count(), 5);
+        assert_eq!(engine.phase(), TimerPhase::Completed);
+        assert_eq!(engine.history().len(), 1);
+        assert_eq!(engine.last_cut().unwrap().count, 5);
+
+        // After disc replacement (P005=OFF), next normal cut increments count to 6.
+        assert!(matches!(
+            engine.process_bits([false; 48], &cfg),
+            TriggerOutcome::None
+        ));
+        assert!(matches!(
+            engine.process_bits(bits_with(32, true), &cfg),
+            TriggerOutcome::Started(_)
+        ));
+        match engine.process_bits([false; 48], &cfg) {
+            TriggerOutcome::Stopped(rec, msg) => {
+                assert_eq!(rec.count, 6);
+                assert!(!msg.contains("디스크 교체"));
+            }
+            _ => panic!("expected normal Stopped outcome after disc replacement"),
+        }
+        assert_eq!(engine.cut_count(), 6);
+        assert_eq!(engine.history().len(), 2);
+    }
+
+    #[test]
+    fn cut_end_with_disc_replace_on_first_cut_stays_zero() {
+        let mut engine = CuttingTimerEngine::new(0);
+        let cfg = TriggerConfig {
+            auto_enabled: true,
+            start_bit_idx: 32, // P040
+            start_edge: TriggerEdge::OnRising,
+            end_bit_idx: 32, // P040
+            end_edge: TriggerEdge::OnFalling,
+            disc_conditions: vec![SignalCondition {
+                bit_idx: 5, // P005
+                active_on: true,
+            }],
+            complete_conditions: Vec::new(),
+            counter_reset_conditions: Vec::new(),
+        };
+
+        assert!(matches!(
+            engine.process_bits([false; 48], &cfg),
+            TriggerOutcome::None
+        ));
+        assert!(matches!(
+            engine.process_bits(bits_with(32, true), &cfg),
+            TriggerOutcome::Started(_)
+        ));
+        // Both cut end (P040 falling) and disc replace (P005 rising) on the exact same poll
+        match engine.process_bits(bits_with(5, true), &cfg) {
+            TriggerOutcome::Stopped(rec, msg) => {
+                assert_eq!(rec.count, 0);
+                assert!(msg.contains("카운트 0 유지"));
+            }
+            _ => panic!("expected Stopped outcome"),
+        }
+        assert_eq!(engine.cut_count(), 0);
+        assert_eq!(engine.history().len(), 1);
     }
 }
