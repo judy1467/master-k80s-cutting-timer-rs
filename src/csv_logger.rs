@@ -105,6 +105,45 @@ pub fn load_last_rows_with_backup(log_path: &Path) -> BTreeMap<u8, CsvRow> {
     last
 }
 
+fn parse_wall_timestamp(raw: &str) -> Option<chrono::NaiveDateTime> {
+    let s = raw.trim();
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
+        .ok()
+}
+
+/// Return the chronologically latest row per station across the primary CSV log
+/// and any unmerged `_backup.csv`. When both rows have parseable timestamps,
+/// compares real `NaiveDateTime` values (with later file order winning on ties);
+/// if Excel reformatted a timestamp into a non-standard string, falls back to
+/// append-only file order so startup restores the active batch's count and last
+/// cut time rather than an older batch's higher count.
+pub fn load_latest_rows_with_backup(log_path: &Path) -> BTreeMap<u8, CsvRow> {
+    let mut latest: BTreeMap<u8, CsvRow> = BTreeMap::new();
+    for path in [log_path.to_path_buf(), backup_log_path(log_path)] {
+        let Ok(rows) = read_data_rows(&path) else {
+            continue;
+        };
+        for row in rows {
+            let keep_existing = match latest.get(&row.station) {
+                Some(existing) => match (
+                    parse_wall_timestamp(&existing.end_wall),
+                    parse_wall_timestamp(&row.end_wall),
+                ) {
+                    (Some(ex_dt), Some(new_dt)) => ex_dt > new_dt,
+                    // Unparseable (e.g., Excel-reformatted) timestamps fall back to file order.
+                    _ => false,
+                },
+                None => false,
+            };
+            if !keep_existing {
+                latest.insert(row.station, row);
+            }
+        }
+    }
+    latest
+}
+
 pub fn load_last_cut_count_for_station_with_backup(log_path: &Path, station: u8) -> u64 {
     load_last_cut_counts_with_backup(log_path)
         .get(&station)
@@ -902,6 +941,77 @@ mod tests {
             assert!(!bpath.exists());
             assert_eq!(read_data_rows(&path).unwrap().len(), 3);
         }
+
+        fs::remove_file(&path).ok();
+        fs::remove_file(&bpath).ok();
+    }
+
+    #[test]
+    fn latest_rows_prefers_newer_batch_after_counter_reset() {
+        let path = temp_path("csv_logger_test_latest_after_reset.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
+
+        // Batch 1 reached count 10; then counter was reset and Batch 2 logged count 1..2
+        write_rows_to_file(
+            &path,
+            &[
+                make_row(0, 10, "2026-12-27 00:10:00", "2026-12-27 00:11:00", 60.0),
+                make_row(0, 1, "2026-12-27 00:20:00", "2026-12-27 00:21:15", 75.0),
+                make_row(1, 8, "2026-12-27 00:15:00", "2026-12-27 00:16:00", 55.0),
+            ],
+        )
+        .unwrap();
+        // Unmerged backup has Batch 2 cut #2 on station 0
+        write_rows_to_file(
+            &bpath,
+            &[make_row(
+                0,
+                2,
+                "2026-12-27 00:22:00",
+                "2026-12-27 00:23:12",
+                72.5,
+            )],
+        )
+        .unwrap();
+
+        let latest = load_latest_rows_with_backup(&path);
+        let st0 = latest.get(&0).expect("station 0 row expected");
+        assert_eq!(st0.count, 2);
+        assert!((st0.elapsed_secs - 72.5).abs() < 1e-6);
+
+        let st1 = latest.get(&1).expect("station 1 row expected");
+        assert_eq!(st1.count, 8);
+        assert!((st1.elapsed_secs - 55.0).abs() < 1e-6);
+
+        fs::remove_file(&path).ok();
+        fs::remove_file(&bpath).ok();
+    }
+
+    #[test]
+    fn latest_rows_handles_excel_reformatted_and_out_of_order_timestamps() {
+        let path = temp_path("csv_logger_test_latest_excel_ts.csv");
+        let bpath = backup_log_path(&path);
+        let _ = fs::remove_file(&bpath);
+
+        // Station 0: Excel reformatted "09:05:00" as "9:05:00" before "10:00:00".
+        // Lexicographical comparison would wrongly put '9' > '1', whereas NaiveDateTime
+        // parses both and picks 10:00:00 (count 1 after reset).
+        // Station 1: Non-ISO locale timestamp falls back cleanly to append order.
+        write_rows_to_file(
+            &path,
+            &[
+                make_row(0, 10, "2026-12-27 9:00:00", "2026-12-27 9:05:00", 60.0),
+                make_row(0, 1, "2026-12-27 9:59:00", "2026-12-27 10:00:00", 65.0),
+                make_row(1, 9, "2026-12-27 오전 9:00:00", "2026-12-27 오전 9:01:00", 50.0),
+                make_row(1, 2, "2026-12-27 오전 10:00:00", "2026-12-27 오전 10:01:00", 70.0),
+            ],
+        )
+        .unwrap();
+
+        let latest = load_latest_rows_with_backup(&path);
+        assert_eq!(latest.get(&0).unwrap().count, 1);
+        assert_eq!(latest.get(&1).unwrap().count, 2);
 
         fs::remove_file(&path).ok();
         fs::remove_file(&bpath).ok();

@@ -134,6 +134,9 @@ pub struct TriggerConfig {
     /// All conditions must match (logical AND) to signal "소재 전량 절단 완료".
     /// Empty means disabled.
     pub complete_conditions: Vec<SignalCondition>,
+    /// All conditions must match (logical AND) to reset the cut counter to 0
+    /// on a rising transition (false -> true). Empty means disabled.
+    pub counter_reset_conditions: Vec<SignalCondition>,
 }
 
 impl Default for TriggerConfig {
@@ -146,6 +149,7 @@ impl Default for TriggerConfig {
             end_edge: TriggerEdge::OnFalling,
             disc_conditions: Vec::new(),
             complete_conditions: Vec::new(),
+            counter_reset_conditions: Vec::new(),
         }
     }
 }
@@ -187,6 +191,14 @@ impl TriggerConfig {
 
     pub fn complete_conditions_summary(&self) -> String {
         Self::summarize_conditions(&self.complete_conditions)
+    }
+
+    pub fn is_counter_reset(&self, snapshot: Option<&crate::protocol::PlcSnapshot>) -> bool {
+        Self::eval_conditions(&self.counter_reset_conditions, snapshot)
+    }
+
+    pub fn counter_reset_conditions_summary(&self) -> String {
+        Self::summarize_conditions(&self.counter_reset_conditions)
     }
 }
 
@@ -381,6 +393,15 @@ impl CuttingTimerEngine {
         self.start_instant = None;
         self.last_elapsed_secs = 0.0;
         self.started_by_auto = false;
+    }
+
+    /// Reset the cut counter back to 0 (e.g. when the machine's counter reset
+    /// button is pressed for a new batch). Returns the previous count and
+    /// preserves active timing and cut history.
+    pub fn reset_count(&mut self) -> u64 {
+        let prev = self.cut_count;
+        self.cut_count = 0;
+        prev
     }
 
     /// Feed the latest 48-bit snapshot and evaluate auto-trigger edges.
@@ -860,6 +881,7 @@ mod tests {
             end_edge: TriggerEdge::OnRising,
             disc_conditions: Vec::new(),
             complete_conditions: Vec::new(),
+            counter_reset_conditions: Vec::new(),
         };
 
         // Start manual run while bit 32 is ON, then reset mid-run
@@ -920,5 +942,52 @@ mod tests {
         let (rec, _) = engine.stop_manual().expect("stop_manual should yield a record");
         assert!((engine.last_cut_secs().unwrap() - rec.elapsed_secs).abs() < 1e-6);
         assert_eq!(engine.current_elapsed_secs(), None);
+    }
+
+    #[test]
+    fn counter_reset_conditions_and_reset_count() {
+        let mut cfg = TriggerConfig::default();
+        let snap_off = crate::protocol::PlcSnapshot {
+            p0: 0x0000,
+            p1: 0x0000,
+            p4: 0x0000,
+            d1: 0,
+        };
+        assert!(!cfg.is_counter_reset(Some(&snap_off)));
+        assert_eq!(cfg.counter_reset_conditions_summary(), "");
+
+        cfg.counter_reset_conditions = vec![SignalCondition {
+            bit_idx: 3, // P003
+            active_on: true,
+        }];
+        assert_eq!(cfg.counter_reset_conditions_summary(), "P003=ON");
+        assert!(!cfg.is_counter_reset(Some(&snap_off)));
+
+        let snap_on = crate::protocol::PlcSnapshot {
+            p0: 1 << 3,
+            p1: 0x0000,
+            p4: 0x0000,
+            d1: 0,
+        };
+        assert!(cfg.is_counter_reset(Some(&snap_on)));
+
+        let mut engine = CuttingTimerEngine::new(10);
+        engine.seed_last_record(CutRecord {
+            count: 10,
+            start_wall: "2026-12-27 00:10:00".into(),
+            end_wall: "2026-12-27 00:11:00".into(),
+            elapsed_secs: 60.0,
+        });
+        assert_eq!(engine.reset_count(), 10);
+        assert_eq!(engine.cut_count(), 0);
+        // History and last cut duration are preserved across counter reset.
+        assert_eq!(engine.history().len(), 1);
+        assert!((engine.last_cut_secs().unwrap() - 60.0).abs() < 1e-6);
+
+        // Next completed cut starts from count 1.
+        engine.start_manual();
+        let (rec, _) = engine.stop_manual().expect("stop_manual should record");
+        assert_eq!(rec.count, 1);
+        assert_eq!(engine.cut_count(), 1);
     }
 }

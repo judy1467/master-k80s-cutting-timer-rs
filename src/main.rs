@@ -57,6 +57,7 @@ struct StationState {
     last_warn_msg: String,
     disc_replace_active: bool,
     cut_complete_active: bool,
+    counter_reset_active: Option<bool>,
 }
 
 impl StationState {
@@ -72,6 +73,7 @@ impl StationState {
             last_warn_msg: String::new(),
             disc_replace_active: false,
             cut_complete_active: false,
+            counter_reset_active: None,
         }
     }
 
@@ -145,12 +147,11 @@ impl App {
             .to_string();
         let mut csv_logger = CsvLogger::new(log_path.clone());
         let backup_notice = csv_logger.recover_backup();
-        let initial_counts = csv_logger::load_last_cut_counts_with_backup(&log_path);
-        let last_rows = csv_logger::load_last_rows_with_backup(&log_path);
+        let last_rows = csv_logger::load_latest_rows_with_backup(&log_path);
 
         let mut stations = BTreeMap::new();
         for &st in &station_list {
-            let init_cnt = initial_counts.get(&st).copied().unwrap_or(0);
+            let init_cnt = last_rows.get(&st).map(|r| r.count).unwrap_or(0);
             let trig = saved_config.trigger_for(st);
             let mut state = StationState::new(st, init_cnt, trig);
             if let Some(r) = last_rows.get(&st) {
@@ -209,10 +210,9 @@ impl App {
             .collect();
 
         if !missing.is_empty() {
-            let counts = csv_logger::load_last_cut_counts_with_backup(&self.base_log_path);
-            let last_rows = csv_logger::load_last_rows_with_backup(&self.base_log_path);
+            let last_rows = csv_logger::load_latest_rows_with_backup(&self.base_log_path);
             for st in missing {
-                let init_cnt = counts.get(&st).copied().unwrap_or(0);
+                let init_cnt = last_rows.get(&st).map(|r| r.count).unwrap_or(0);
                 let trig = self.saved_config.trigger_for(st);
                 let mut state = StationState::new(st, init_cnt, trig);
                 if let Some(r) = last_rows.get(&st) {
@@ -316,7 +316,7 @@ impl App {
             };
 
             let station_label = format!("국번 {:02}", st.station);
-            let count_label = format!("누적 {}회", st.engine.cut_count());
+            let count_label = format!("카운트 {}회", st.engine.cut_count());
             let mut header_font = (ch * 0.11).min(cw * 0.11).clamp(12.0, 72.0);
             let mut count_font = (ch * 0.075).min(cw * 0.075).clamp(10.0, 48.0);
             let g_left = painter.layout_no_wrap(
@@ -593,6 +593,7 @@ impl App {
         self.active_session.store(sid, Ordering::Relaxed);
         for st in self.stations.values_mut() {
             st.engine.clear_prev_bits();
+            st.counter_reset_active = None;
             st.link = StationLinkState::Waiting;
             st.reset_link_warn();
         }
@@ -637,6 +638,7 @@ impl App {
             st.link = StationLinkState::Waiting;
             st.disc_replace_active = false;
             st.cut_complete_active = false;
+            st.counter_reset_active = None;
             if let Some(abort_msg) = st.engine.abort_auto_if_running("모니터링 중지") {
                 logs.push(if is_multi {
                     format!("[국번 {:02}] {}", st.station, abort_msg)
@@ -738,6 +740,7 @@ impl App {
                     for st in self.stations.values_mut() {
                         st.disc_replace_active = false;
                         st.cut_complete_active = false;
+                        st.counter_reset_active = None;
                         st.engine.clear_prev_bits();
                         st.reset_link_warn();
                     }
@@ -753,6 +756,7 @@ impl App {
                     let mut recovered = false;
                     let mut disc_log = None;
                     let mut complete_log = None;
+                    let mut counter_reset_log = None;
                     let outcome = if let Some(st) = self.stations.get_mut(&station) {
                         if st.warn_repeat_cnt > 0 {
                             recovered = true;
@@ -791,6 +795,30 @@ impl App {
                                 format!("{}소재 전량 절단 완료 해제 ({})", prefix, detail)
                             });
                         }
+                        let reset_now = st.trigger_cfg.is_counter_reset(Some(&snapshot));
+                        let trigger_reset =
+                            matches!(st.counter_reset_active, Some(false)) && reset_now;
+                        st.counter_reset_active = Some(reset_now);
+                        if trigger_reset {
+                            let prev_cnt = st.engine.reset_count();
+                            let summary = st.trigger_cfg.counter_reset_conditions_summary();
+                            let detail = if summary.is_empty() {
+                                "버튼".to_string()
+                            } else {
+                                summary
+                            };
+                            counter_reset_log = Some(if prev_cnt > 0 {
+                                format!(
+                                    "{}↺ 카운터 초기화 신호 감지 ({}) — 카운트 {} → 0 초기화",
+                                    prefix, detail, prev_cnt
+                                )
+                            } else {
+                                format!(
+                                    "{}↺ 카운터 초기화 신호 감지 ({}) — 카운트 0",
+                                    prefix, detail
+                                )
+                            });
+                        }
                         let bits = snapshot.to_bit_map();
                         st.engine.process_bits(bits, &st.trigger_cfg)
                     } else {
@@ -804,6 +832,9 @@ impl App {
                         self.push_log(&msg);
                     }
                     if let Some(msg) = complete_log {
+                        self.push_log(&msg);
+                    }
+                    if let Some(msg) = counter_reset_log {
                         self.push_log(&msg);
                     }
                     self.update_overall_status();
@@ -829,6 +860,7 @@ impl App {
                     let mut abort_log = None;
                     if let Some(st) = self.stations.get_mut(&station) {
                         st.link = StationLinkState::Warn;
+                        st.counter_reset_active = None;
                         if let Some(abort_msg) = st.engine.abort_auto_if_running("PLC 응답 없음") {
                             abort_log = Some(format!("{}{}", prefix, abort_msg));
                         } else {
@@ -857,6 +889,7 @@ impl App {
                         st.link = StationLinkState::Waiting;
                         st.disc_replace_active = false;
                         st.cut_complete_active = false;
+                        st.counter_reset_active = None;
                         if let Some(abort_msg) = st.engine.abort_auto_if_running("통신 끊김") {
                             abort_logs.push(if is_multi {
                                 format!("[국번 {:02}] {}", st.station, abort_msg)
@@ -928,6 +961,21 @@ impl App {
             s.engine.reset();
         }
         self.push_log(&format!("{}타이머 초기화", prefix));
+    }
+
+    fn reset_counter_manual(&mut self) {
+        let sel = self.selected_station;
+        let prefix = self.format_station_prefix(sel);
+        let prev = self
+            .stations
+            .get_mut(&sel)
+            .map(|s| s.engine.reset_count())
+            .unwrap_or(0);
+        if prev > 0 {
+            self.push_log(&format!("{}↺ 수동 카운트 초기화 ({} → 0)", prefix, prev));
+        } else {
+            self.push_log(&format!("{}↺ 수동 카운트 초기화 (0)", prefix));
+        }
     }
 }
 
@@ -1539,6 +1587,14 @@ impl eframe::App for App {
                         "complete",
                         COMPLETE_ALERT_FG,
                     );
+                    ui.add_space(4.0);
+                    draw_condition_section(
+                        ui,
+                        &mut st_state.trigger_cfg.counter_reset_conditions,
+                        "카운터 초기화 조건 (모두 만족·AND):",
+                        "counter_reset",
+                        egui::Color32::from_rgb(0x15, 0x65, 0xC0),
+                    );
                 });
                 if st_state.trigger_cfg != prev_trigger {
                     trigger_changed = true;
@@ -1547,6 +1603,14 @@ impl eframe::App for App {
                         st_state.trigger_cfg.is_disc_replace(st_state.snapshot.as_ref());
                     st_state.cut_complete_active =
                         st_state.trigger_cfg.is_cut_complete(st_state.snapshot.as_ref());
+                    st_state.counter_reset_active = if st_state.link == StationLinkState::Ok {
+                        st_state
+                            .snapshot
+                            .as_ref()
+                            .map(|s| st_state.trigger_cfg.is_counter_reset(Some(s)))
+                    } else {
+                        None
+                    };
                 }
             }
 
@@ -1558,6 +1622,14 @@ impl eframe::App for App {
                         state.trigger_cfg.is_disc_replace(state.snapshot.as_ref());
                     state.cut_complete_active =
                         state.trigger_cfg.is_cut_complete(state.snapshot.as_ref());
+                    state.counter_reset_active = if state.link == StationLinkState::Ok {
+                        state
+                            .snapshot
+                            .as_ref()
+                            .map(|s| state.trigger_cfg.is_counter_reset(Some(s)))
+                    } else {
+                        None
+                    };
                     self.saved_config.set_trigger_for(st_id, all_cfg.clone());
                 }
                 self.persist_config();
@@ -1771,7 +1843,7 @@ impl eframe::App for App {
 
             // ── Section 5: 절단 시간 기록 ──────────────────────────────────
             let rem_for_5_and_6 = ui.available_height();
-            let table_height = ((rem_for_5_and_6 - 128.0) * 0.58).max(110.0);
+            let table_height = ((rem_for_5_and_6 - 128.0) * 0.56).clamp(64.0, 420.0);
             let table_scale = scale.min(1.25);
             let row_h = (24.0 * table_scale).round();
             let table_font = (13.0 * table_scale).clamp(12.5, 17.0);
@@ -1785,16 +1857,26 @@ impl eframe::App for App {
                     .unwrap_or(0);
                 let hist_title = if is_multi {
                     format!(
-                        "절단 시간 기록 [국번 {:02}] — 누적 {}회 ({} 통합 자동 저장)",
+                        "절단 시간 기록 [국번 {:02}] — 카운트 {}회 ({} 통합 자동 저장)",
                         sel_station, cut_count, self.csv_filename
                     )
                 } else {
                     format!(
-                        "절단 시간 기록 — 누적 {}회 ({} 자동 저장)",
+                        "절단 시간 기록 — 카운트 {}회 ({} 자동 저장)",
                         cut_count, self.csv_filename
                     )
                 };
-                ui.label(hist_title);
+                let mut do_reset_counter = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(hist_title);
+                    ui.add_space(8.0);
+                    if ui.small_button("카운트 초기화").clicked() {
+                        do_reset_counter = true;
+                    }
+                });
+                if do_reset_counter {
+                    self.reset_counter_manual();
+                }
                 ui.add_space(4.0);
 
                 let col_total = (ui.available_width() - 52.0).max(500.0);
@@ -1807,7 +1889,7 @@ impl eframe::App for App {
                     ui.add_sized(
                         [col_count, row_h],
                         egui::Label::new(
-                            egui::RichText::new("회차").strong().size(table_font),
+                            egui::RichText::new("카운트").strong().size(table_font),
                         ),
                     );
                     ui.add_sized(

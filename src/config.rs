@@ -158,6 +158,8 @@ impl AppConfig {
         let disc_conditions = Self::format_signal_conditions(&self.default_trigger.disc_conditions);
         let complete_conditions =
             Self::format_signal_conditions(&self.default_trigger.complete_conditions);
+        let counter_reset_conditions =
+            Self::format_signal_conditions(&self.default_trigger.counter_reset_conditions);
 
         let station_spec = protocol::format_stations(&self.stations);
         let mut out = format!(
@@ -172,7 +174,8 @@ impl AppConfig {
              end_bit = {}\r\n\
              end_edge = {}\r\n\
              disc_conditions = {}\r\n\
-             complete_conditions = {}\r\n",
+             complete_conditions = {}\r\n\
+             counter_reset_conditions = {}\r\n",
             self.host.trim(),
             self.port,
             station_spec,
@@ -184,6 +187,7 @@ impl AppConfig {
             self.default_trigger.end_edge.as_config_str(),
             disc_conditions,
             complete_conditions,
+            counter_reset_conditions,
         );
 
         for (&st, trig) in &self.station_triggers {
@@ -197,6 +201,7 @@ impl AppConfig {
                 .unwrap_or("P040");
             let st_disc = Self::format_signal_conditions(&trig.disc_conditions);
             let st_complete = Self::format_signal_conditions(&trig.complete_conditions);
+            let st_counter_reset = Self::format_signal_conditions(&trig.counter_reset_conditions);
             out.push_str(&format!(
                 "\r\n[station.{}]\r\n\
                  auto_enabled = {}\r\n\
@@ -205,7 +210,8 @@ impl AppConfig {
                  end_bit = {}\r\n\
                  end_edge = {}\r\n\
                  disc_conditions = {}\r\n\
-                 complete_conditions = {}\r\n",
+                 complete_conditions = {}\r\n\
+                 counter_reset_conditions = {}\r\n",
                 st,
                 trig.auto_enabled,
                 st_start,
@@ -214,6 +220,7 @@ impl AppConfig {
                 trig.end_edge.as_config_str(),
                 st_disc,
                 st_complete,
+                st_counter_reset,
             ));
         }
 
@@ -260,6 +267,11 @@ impl AppConfig {
             "complete_conditions" => {
                 if let Some(conds) = Self::parse_signal_conditions(val) {
                     trig.complete_conditions = conds;
+                }
+            }
+            "counter_reset_conditions" => {
+                if let Some(conds) = Self::parse_signal_conditions(val) {
+                    trig.counter_reset_conditions = conds;
                 }
             }
             // Legacy v0.4.0 single-sensor keys
@@ -426,6 +438,10 @@ mod tests {
                         active_on: false,
                     },
                 ],
+                counter_reset_conditions: vec![SignalCondition {
+                    bit_idx: 10, // P00A
+                    active_on: true,
+                }],
             },
             station_triggers: BTreeMap::new(),
         };
@@ -436,6 +452,7 @@ mod tests {
         assert!(text.contains("end_bit = P042"));
         assert!(text.contains("disc_conditions = P005:off, P040:on"));
         assert!(text.contains("complete_conditions = P008:on, P009:off"));
+        assert!(text.contains("counter_reset_conditions = P00A:on"));
 
         let parsed = AppConfig::from_ini_str(&text);
         assert_eq!(parsed, cfg);
@@ -462,6 +479,10 @@ mod tests {
                     bit_idx: 16, // P010
                     active_on: true,
                 }],
+                counter_reset_conditions: vec![SignalCondition {
+                    bit_idx: 2, // P002
+                    active_on: true,
+                }],
             },
             station_triggers: BTreeMap::new(),
         };
@@ -486,6 +507,10 @@ mod tests {
                 bit_idx: 17, // P011
                 active_on: false,
             }],
+            counter_reset_conditions: vec![SignalCondition {
+                bit_idx: 3, // P003
+                active_on: false,
+            }],
         };
         let t1 = TriggerConfig {
             auto_enabled: false,
@@ -495,6 +520,7 @@ mod tests {
             end_edge: TriggerEdge::OnRising,
             disc_conditions: Vec::new(),
             complete_conditions: Vec::new(),
+            counter_reset_conditions: Vec::new(),
         };
         cfg.set_trigger_for(0, t0.clone());
         cfg.set_trigger_for(1, t1.clone());
@@ -505,6 +531,9 @@ mod tests {
         assert!(text.contains("complete_conditions = P010:on"));
         assert!(text.contains("complete_conditions = P011:off"));
         assert!(text.contains("complete_conditions = NONE"));
+        assert!(text.contains("counter_reset_conditions = P002:on"));
+        assert!(text.contains("counter_reset_conditions = P003:off"));
+        assert!(text.contains("counter_reset_conditions = NONE"));
 
         let parsed = AppConfig::from_ini_str(&text);
         assert_eq!(parsed.trigger_for(0), t0);
@@ -548,6 +577,8 @@ mod tests {
         assert!(parsed.default_trigger.disc_conditions.is_empty());
         // Missing complete_conditions defaults to empty
         assert!(parsed.default_trigger.complete_conditions.is_empty());
+        // Missing counter_reset_conditions defaults to empty
+        assert!(parsed.default_trigger.counter_reset_conditions.is_empty());
     }
 
     #[test]
@@ -606,6 +637,34 @@ mod tests {
         // NONE clears / defaults to empty
         let parsed3 = AppConfig::from_ini_str("complete_conditions = NONE\r\n");
         assert!(parsed3.default_trigger.complete_conditions.is_empty());
+    }
+
+    #[test]
+    fn counter_reset_conditions_partial_invalid_values() {
+        let mixed = "counter_reset_conditions = p003:on, INVALID:on, P004=off, P007:bogus\r\n";
+        let parsed = AppConfig::from_ini_str(mixed);
+        assert_eq!(
+            parsed.default_trigger.counter_reset_conditions,
+            vec![
+                SignalCondition {
+                    bit_idx: protocol::bit_index("P003").unwrap(),
+                    active_on: true,
+                },
+                SignalCondition {
+                    bit_idx: protocol::bit_index("P004").unwrap(),
+                    active_on: false,
+                },
+            ]
+        );
+        assert!(parsed.default_trigger.disc_conditions.is_empty());
+        assert!(parsed.default_trigger.complete_conditions.is_empty());
+
+        let parsed2 =
+            AppConfig::from_ini_str("counter_reset_conditions = INVALID:on, P007:bogus\r\n");
+        assert!(parsed2.default_trigger.counter_reset_conditions.is_empty());
+
+        let parsed3 = AppConfig::from_ini_str("counter_reset_conditions = NONE\r\n");
+        assert!(parsed3.default_trigger.counter_reset_conditions.is_empty());
     }
 
     #[test]
