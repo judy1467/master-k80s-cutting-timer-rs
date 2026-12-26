@@ -298,31 +298,63 @@ impl App {
             let white = egui::Color32::WHITE;
             let soft = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200);
 
+            let pad_x = (cw * 0.05).clamp(10.0, 42.0);
+            let pad_y = (ch * 0.045).clamp(8.0, 36.0);
+            let inner_w = (cw - pad_x * 2.0).max(20.0);
+
+            let fit_font = |text: &str, desired: f32, max_w: f32, min_sz: f32| -> f32 {
+                let g = painter.layout_no_wrap(
+                    text.to_string(),
+                    egui::FontId::proportional(desired),
+                    white,
+                );
+                if g.size().x > max_w && g.size().x > 0.0 {
+                    (desired * (max_w / g.size().x) * 0.98).clamp(min_sz, desired)
+                } else {
+                    desired
+                }
+            };
+
+            let station_label = format!("국번 {:02}", st.station);
+            let count_label = format!("누적 {}회", st.engine.cut_count());
+            let mut header_font = (ch * 0.11).min(cw * 0.11).clamp(12.0, 72.0);
+            let mut count_font = (ch * 0.075).min(cw * 0.075).clamp(10.0, 48.0);
+            let g_left = painter.layout_no_wrap(
+                station_label.clone(),
+                egui::FontId::proportional(header_font),
+                white,
+            );
+            let g_right = painter.layout_no_wrap(
+                count_label.clone(),
+                egui::FontId::proportional(count_font),
+                soft,
+            );
+            let min_header_gap = (cw * 0.04).clamp(12.0, 40.0);
+            let header_total = g_left.size().x + min_header_gap + g_right.size().x;
+            if header_total > inner_w && header_total > 0.0 {
+                let ratio = (inner_w / header_total) * 0.98;
+                header_font = (header_font * ratio).clamp(11.0, header_font);
+                count_font = (count_font * ratio).clamp(10.0, count_font);
+            }
+
             painter.text(
-                card.left_top() + egui::vec2(ch * 0.06, ch * 0.05),
+                card.left_top() + egui::vec2(pad_x, pad_y),
                 egui::Align2::LEFT_TOP,
-                format!("국번 {:02}", st.station),
-                egui::FontId::proportional((ch * 0.13).clamp(12.0, 90.0)),
+                station_label,
+                egui::FontId::proportional(header_font),
                 white,
             );
             painter.text(
-                card.right_top() + egui::vec2(-ch * 0.06, ch * 0.07),
+                card.right_top()
+                    + egui::vec2(-pad_x, pad_y + (header_font - count_font) * 0.22),
                 egui::Align2::RIGHT_TOP,
-                format!("누적 {}회", st.engine.cut_count()),
-                egui::FontId::proportional((ch * 0.09).clamp(10.0, 60.0)),
+                count_label,
+                egui::FontId::proportional(count_font),
                 soft,
             );
 
-            let center_pos = card.center() + egui::vec2(0.0, ch * 0.02);
+            let last_cut = st.engine.last_cut();
             let sub_text = if disc_replace {
-                let disc_font = (ch * 0.28).min(cw * 0.155).clamp(16.0, 240.0);
-                painter.text(
-                    center_pos,
-                    egui::Align2::CENTER_CENTER,
-                    "디스크 교체",
-                    egui::FontId::proportional(disc_font),
-                    white,
-                );
                 let summary = st.trigger_cfg.disc_conditions_summary();
                 let mut text = if summary.is_empty() {
                     "디스크 교체 센서 감지".to_string()
@@ -334,14 +366,6 @@ impl App {
                 }
                 text
             } else if cut_complete {
-                let complete_font = (ch * 0.28).min(cw * 0.155).clamp(16.0, 240.0);
-                painter.text(
-                    center_pos,
-                    egui::Align2::CENTER_CENTER,
-                    "절단 완료",
-                    egui::FontId::proportional(complete_font),
-                    white,
-                );
                 let summary = st.trigger_cfg.complete_conditions_summary();
                 if summary.is_empty() {
                     "소재 전량 절단 완료 센서 감지".to_string()
@@ -349,75 +373,6 @@ impl App {
                     format!("소재 전량 절단 완료 ({})", summary)
                 }
             } else {
-                let big = (ch * 0.36).min(cw * 0.25).clamp(16.0, 340.0);
-                let big_center = egui::pos2(card.center().x, card.top() + ch * 0.42);
-                let pill_pad_y = big * 0.08;
-                let last_cut = st.engine.last_cut();
-
-                if let Some(last) = last_cut {
-                    let main_label = format!("{:.2} 초", last.elapsed_secs);
-                    if cutting_timer::timer::is_short_cut(last.elapsed_secs) {
-                        let galley = painter.layout_no_wrap(
-                            main_label,
-                            egui::FontId::proportional(big),
-                            SHORT_CUT_COLOR,
-                        );
-                        let pad = egui::vec2(big * 0.22, pill_pad_y);
-                        let pill = egui::Rect::from_center_size(
-                            big_center,
-                            galley.size() + pad * 2.0,
-                        );
-                        painter.rect_filled(pill, (big * 0.18).clamp(6.0, 28.0), white);
-                        painter.galley(
-                            pill.center() - galley.size() * 0.5,
-                            galley,
-                            SHORT_CUT_COLOR,
-                        );
-                    } else {
-                        painter.text(
-                            big_center,
-                            egui::Align2::CENTER_CENTER,
-                            main_label,
-                            egui::FontId::proportional(big),
-                            white,
-                        );
-                    }
-                } else {
-                    painter.text(
-                        big_center,
-                        egui::Align2::CENTER_CENTER,
-                        "- 초",
-                        egui::FontId::proportional(big),
-                        white,
-                    );
-                }
-
-                let (live_label, live_color) =
-                    if let Some(live_secs) = st.engine.current_elapsed_secs() {
-                        (
-                            format!("▶ 실시간 {:.1} 초", live_secs),
-                            egui::Color32::from_rgb(0xFF, 0xF5, 0x9D),
-                        )
-                    } else {
-                        ("실시간 0.0 초".to_string(), soft)
-                    };
-                let live_chars = live_label.chars().count().max(1) as f32;
-                let live_font = (ch * 0.13)
-                    .min((cw * 0.90) / (live_chars * 0.62))
-                    .clamp(11.0, 90.0);
-                let big_bottom = big_center.y + big * 0.5 + pill_pad_y;
-                let live_y = (big_bottom
-                    + (ch * 0.03).clamp(6.0, 28.0)
-                    + live_font * 0.5)
-                    .min(card.bottom() - ch * 0.16 - live_font * 0.5);
-                painter.text(
-                    egui::pos2(card.center().x, live_y),
-                    egui::Align2::CENTER_CENTER,
-                    live_label,
-                    egui::FontId::proportional(live_font),
-                    live_color,
-                );
-
                 match (running, last_cut) {
                     (true, Some(last)) => {
                         let end_time = last.end_wall.split_whitespace().last().unwrap_or("");
@@ -431,22 +386,127 @@ impl App {
                     (false, None) => "절단 기록 없음".to_string(),
                 }
             };
+
             let bottom_text = if st.link == StationLinkState::Warn {
                 format!("⚠ 응답 없음 (마지막 값 표시) — {}", sub_text)
             } else {
                 sub_text
             };
-            let bottom_chars = bottom_text.chars().count().max(1) as f32;
-            let bottom_font = (ch * 0.09)
-                .min((cw * 0.92) / (bottom_chars * 0.65))
-                .clamp(10.0, 60.0);
+            let desired_bottom = (ch * 0.068).min(cw * 0.068).clamp(10.0, 44.0);
+            let bottom_font = fit_font(&bottom_text, desired_bottom, inner_w, 9.0);
+            let bottom_top = card.bottom() - pad_y - bottom_font;
             painter.text(
-                card.center_bottom() + egui::vec2(0.0, -ch * 0.05),
+                card.center_bottom() + egui::vec2(0.0, -pad_y),
                 egui::Align2::CENTER_BOTTOM,
                 bottom_text,
                 egui::FontId::proportional(bottom_font),
                 soft,
             );
+
+            let center_pos = card.center() + egui::vec2(0.0, ch * 0.02);
+            if disc_replace {
+                let desired_alert = (ch * 0.28).min(cw * 0.22).clamp(16.0, 240.0);
+                let disc_font = fit_font("디스크 교체", desired_alert, inner_w, 14.0);
+                painter.text(
+                    center_pos,
+                    egui::Align2::CENTER_CENTER,
+                    "디스크 교체",
+                    egui::FontId::proportional(disc_font),
+                    white,
+                );
+            } else if cut_complete {
+                let desired_alert = (ch * 0.28).min(cw * 0.22).clamp(16.0, 240.0);
+                let complete_font = fit_font("절단 완료", desired_alert, inner_w, 14.0);
+                painter.text(
+                    center_pos,
+                    egui::Align2::CENTER_CENTER,
+                    "절단 완료",
+                    egui::FontId::proportional(complete_font),
+                    white,
+                );
+            } else {
+                let (main_label, is_short) = match last_cut {
+                    Some(last) => (
+                        format!("{:.2} 초", last.elapsed_secs),
+                        cutting_timer::timer::is_short_cut(last.elapsed_secs),
+                    ),
+                    None => ("- 초".to_string(), false),
+                };
+
+                let desired_big = (ch * 0.34).min(cw * 0.24).clamp(16.0, 320.0);
+                let big = if is_short {
+                    // Account for horizontal pill padding (0.16 * big on each side)
+                    let probe = painter.layout_no_wrap(
+                        main_label.clone(),
+                        egui::FontId::proportional(desired_big),
+                        SHORT_CUT_COLOR,
+                    );
+                    let pill_w = probe.size().x + desired_big * 0.32;
+                    let max_pill_w = cw * 0.90;
+                    if pill_w > max_pill_w && pill_w > 0.0 {
+                        (desired_big * (max_pill_w / pill_w) * 0.98).clamp(14.0, desired_big)
+                    } else {
+                        desired_big
+                    }
+                } else {
+                    fit_font(&main_label, desired_big, inner_w, 14.0)
+                };
+
+                let big_center = egui::pos2(card.center().x, card.top() + ch * 0.44);
+                let pill_pad_y = big * 0.06;
+                let main_bottom = if is_short {
+                    let galley = painter.layout_no_wrap(
+                        main_label,
+                        egui::FontId::proportional(big),
+                        SHORT_CUT_COLOR,
+                    );
+                    let pad = egui::vec2(big * 0.16, pill_pad_y);
+                    let max_rect = card.shrink2(egui::vec2(pad_x * 0.5, 0.0));
+                    let pill_size = egui::vec2(
+                        (galley.size().x + pad.x * 2.0).min(max_rect.width()),
+                        galley.size().y + pad.y * 2.0,
+                    );
+                    let pill = egui::Rect::from_center_size(big_center, pill_size);
+                    painter.rect_filled(pill, (big * 0.16).clamp(6.0, 24.0), white);
+                    painter.galley(
+                        pill.center() - galley.size() * 0.5,
+                        galley,
+                        SHORT_CUT_COLOR,
+                    );
+                    pill.bottom()
+                } else {
+                    let galley = painter.layout_no_wrap(
+                        main_label,
+                        egui::FontId::proportional(big),
+                        white,
+                    );
+                    let g_size = galley.size();
+                    painter.galley(big_center - g_size * 0.5, galley, white);
+                    big_center.y + g_size.y * 0.5
+                };
+
+                let (live_label, live_color) =
+                    if let Some(live_secs) = st.engine.current_elapsed_secs() {
+                        (
+                            format!("▶ 실시간 {:.1} 초", live_secs),
+                            egui::Color32::from_rgb(0xFF, 0xF5, 0x9D),
+                        )
+                    } else {
+                        ("실시간 0.0 초".to_string(), soft)
+                    };
+                let desired_live = (big * 0.42).min(ch * 0.10).clamp(11.0, 68.0);
+                let live_font = fit_font(&live_label, desired_live, inner_w, 10.0);
+                let live_gap = (ch * 0.035).clamp(8.0, 28.0);
+                let max_live_y = bottom_top - (ch * 0.03).clamp(6.0, 24.0) - live_font * 0.5;
+                let live_y = (main_bottom + live_gap + live_font * 0.5).min(max_live_y);
+                painter.text(
+                    egui::pos2(card.center().x, live_y),
+                    egui::Align2::CENTER_CENTER,
+                    live_label,
+                    egui::FontId::proportional(live_font),
+                    live_color,
+                );
+            }
         }
     }
 
